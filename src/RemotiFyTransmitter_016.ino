@@ -181,8 +181,8 @@ void setup() {
   delay(500);
 
   tft.begin();
-  tft.setRotation(1);
-  uint16_t calData[5] = { 286, 3635, 264, 3541, 7 };
+  tft.setRotation(3);
+  uint16_t calData[5] = { 359, 3547, 290, 3413, 1 };
   tft.setTouch(calData);
 
   lv_init();
@@ -271,7 +271,7 @@ void loop() {
       uint8_t selected_hw_id = lv_dropdown_get_selected(dd_hardware_input);
       if (selected_hw_id == 0) {
         lv_label_set_text(lbl_hw_status_val, "Deaktiviert");
-      } else if (selected_hw_id >= 1 && selected_hw_id <= 4) {
+      } else if (get_analog_axis_index(selected_hw_id) >= 0) {
         int16_t raw_val = read_hardware_raw(selected_hw_id);
         const char *axis_name = get_hardware_label(selected_hw_id);
         uint8_t db_setting = (active_channel_idx >= 0 && active_channel_idx < MAX_CHANNELS) ? currentConfig.channels[active_channel_idx].deadband : 0;

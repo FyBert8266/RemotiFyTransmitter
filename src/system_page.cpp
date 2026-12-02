@@ -118,7 +118,9 @@ void build_calib_subtab(lv_obj_t *parent_side_tabview) {
 
   dd_cal_axis = lv_dropdown_create(tab_cal_analog);
   lv_obj_set_grid_cell(dd_cal_axis, LV_GRID_ALIGN_START, 0, 1, LV_GRID_ALIGN_CENTER, 0, 1);
-  lv_dropdown_set_options(dd_cal_axis, "Joystick L X\nJoystick L Y\nJoystick R X\nJoystick R Y");
+  lv_dropdown_set_options(dd_cal_axis,
+                          "Joystick L X\nJoystick L Y\nJoystick R X\nJoystick R Y\n"
+                          "Joystick 3 X\nJoystick 3 Y\nJoystick 4 X\nJoystick 4 Y");
   lv_dropdown_set_selected(dd_cal_axis, active_cal_axis_idx);
   lv_obj_set_size(dd_cal_axis, 170, 30);
   lv_obj_add_event_cb(dd_cal_axis, cal_axis_select_cb, LV_EVENT_VALUE_CHANGED, NULL);
@@ -454,19 +456,19 @@ static void cal_axis_select_cb(lv_event_t *e) {
 }
 
 static void cal_set_min_cb(lv_event_t *e) {
-  int16_t current_raw = read_hardware_raw(active_cal_axis_idx + 1);
+  int16_t current_raw = read_hardware_raw(get_analog_axis_hardware_id(active_cal_axis_idx));
   sysCalibration.axes[active_cal_axis_idx].rawMin = current_raw;
   lv_label_set_text_fmt(lbl_cal_min_val, "Min: %d", current_raw);
 }
 
 static void cal_set_center_cb(lv_event_t *e) {
-  int16_t current_raw = read_hardware_raw(active_cal_axis_idx + 1);
+  int16_t current_raw = read_hardware_raw(get_analog_axis_hardware_id(active_cal_axis_idx));
   sysCalibration.axes[active_cal_axis_idx].rawCenter = current_raw;
   lv_label_set_text_fmt(lbl_cal_center_val, "Mitte: %d", current_raw);
 }
 
 static void cal_set_max_cb(lv_event_t *e) {
-  int16_t current_raw = read_hardware_raw(active_cal_axis_idx + 1);
+  int16_t current_raw = read_hardware_raw(get_analog_axis_hardware_id(active_cal_axis_idx));
   sysCalibration.axes[active_cal_axis_idx].rawMax = current_raw;
   lv_label_set_text_fmt(lbl_cal_max_val, "Max: %d", current_raw);
 }
@@ -590,7 +592,7 @@ void notify_user_touch_activity(void) {
 
 void update_system_page_ui(void) {
   if (lbl_cal_raw_val && lv_obj_is_valid(lbl_cal_raw_val)) {
-    int16_t raw_val = read_hardware_raw(active_cal_axis_idx + 1);
+    int16_t raw_val = read_hardware_raw(get_analog_axis_hardware_id(active_cal_axis_idx));
     lv_label_set_text_fmt(lbl_cal_raw_val, "Live: %d", raw_val);
   }
 

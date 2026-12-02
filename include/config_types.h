@@ -191,7 +191,7 @@ struct __attribute__((packed)) AnalogCalibration {
 
 struct __attribute__((packed)) SystemCalibrationConfig {
   uint32_t magicMarker;       // Zur Validierung der gespeicherten Daten (0xCA11BEEF)
-  AnalogCalibration axes[4];  // Index 0 bis 3 für Joystick L X, L Y, R X, R Y
+  AnalogCalibration axes[8];  // Kalibrierung der acht analogen ADS1115-Eingaenge
   uint8_t displayBrightness;  // Gespeicherte Displayhelligkeit in Prozent (10-100)
   uint8_t autoDimEnabled;     // NEU: Auto-Dimming Status (0: Aus, 1: Ein)
   char senderName[16];        // NEU: Persistenter Sendername für Kopplung & Status

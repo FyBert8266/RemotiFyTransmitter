@@ -96,7 +96,7 @@ static void core0_realtime_task(void *pvParameters) {
         uint8_t hw_id = localConfigCopy.channels[i].hardwareInputChannel;
         uint16_t raw_pwm = 1500;
 
-        if (hw_id >= 1 && hw_id <= 4) {
+        if (get_analog_axis_index(hw_id) >= 0) {
           int16_t raw_val = read_hardware_raw(hw_id);
           uint8_t db = localConfigCopy.channels[i].deadband;
           raw_pwm = read_hardware_calibrated_pwm(hw_id, raw_val, db);

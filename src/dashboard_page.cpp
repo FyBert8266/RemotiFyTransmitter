@@ -240,8 +240,8 @@ static bool read_hardware_light_state(const ChannelConfig &ch) {
   uint8_t hw_id = ch.hardwareInputChannel;
   if (hw_id == 0) return false;
 
-  // Analoge Geber (1..4): Auslenkung ueber 50% der kalibrierten Spanne als EIN werten
-  if (hw_id >= 1 && hw_id <= 4) {
+  // Analoge Geber: Auslenkung ueber 50% der kalibrierten Spanne als EIN werten
+  if (get_analog_axis_index(hw_id) >= 0) {
     int16_t raw_val = read_hardware_raw(hw_id);
     int16_t pct = read_hardware_calibrated_percent(hw_id, raw_val, ch.deadband);
     bool active = (pct > 50);
@@ -319,7 +319,7 @@ uint16_t get_winch_hardware_pwm(int winch_channel_idx) {
   }
 
   int pct = 0;
-  if (hw_id >= 1 && hw_id <= 4) {
+  if (get_analog_axis_index(hw_id) >= 0) {
     int16_t raw_val = read_hardware_raw(hw_id);
     pct = (int)read_hardware_calibrated_percent(hw_id, raw_val, ch.deadband);
   } else {

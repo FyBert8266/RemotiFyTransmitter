@@ -14,23 +14,58 @@
 
 SystemCalibrationConfig sysCalibration;
 
+struct __attribute__((packed)) LegacySystemCalibrationConfig {
+  uint32_t magicMarker;
+  AnalogCalibration axes[4];
+  uint8_t displayBrightness;
+  uint8_t autoDimEnabled;
+  char senderName[16];
+};
+
 const HardwareInputDef AVAILABLE_HARDWARE_INPUTS[NUM_HARDWARE_INPUTS] = {
   { 0, "Kein Geber", 0x00, 0 },
   { 1, "Joystick L X", 0x48, 0 },  
   { 2, "Joystick L Y", 0x48, 1 },  
-  { 3, "Joystick R X", 0x48, 2 },
-  { 4, "Joystick R Y", 0x48, 3 },
+  { 3, "Joystick R X", 0x49, 0 },
+  { 4, "Joystick R Y", 0x49, 1 },
   { 5, "Schalter A", 0x00, 0 },
   { 6, "Schalter B", 0x00, 0 },
   { 7, "Taster C", 0x00, 0 },
-  { 8, "Encoder D", 0x00, 0 }
+  { 8, "Encoder D", 0x00, 0 },
+  { 9, "Joystick 3 X", 0x48, 2 },
+  { 10, "Joystick 3 Y", 0x48, 3 },
+  { 11, "Joystick 4 X", 0x49, 2 },
+  { 12, "Joystick 4 Y", 0x49, 3 }
 };
 
 Adafruit_ADS1115 ads1;
+Adafruit_ADS1115 ads2;
 
-// Interner Cache fuer die 4 analogen Achsen zur Entlastung des I2C-Busses
-static int16_t cached_raw_axes[4] = {8759, 8759, 8759, 8759}; // Start mit Mittelstellung
+// Interner Cache fuer die analogen Achsen zur Entlastung des I2C-Busses
+static int16_t cached_raw_axes[NUM_ANALOG_AXES] = {
+  8759, 8759, 8759, 8759, 8759, 8759, 8759, 8759
+};
 static uint8_t current_cache_channel = 0;
+static bool ads1_available = false;
+static bool ads2_available = false;
+static const uint8_t CACHE_UPDATE_INTERVAL_MS = 2;
+
+int8_t get_analog_axis_index(uint8_t hw_id) {
+  if (hw_id >= 1 && hw_id <= 4) {
+    return (int8_t)(hw_id - 1);
+  }
+  if (hw_id >= 9 && hw_id <= 12) {
+    return (int8_t)(hw_id - 5);
+  }
+  return -1;
+}
+
+uint8_t get_analog_axis_hardware_id(uint8_t axis_index) {
+  static const uint8_t analog_hardware_ids[NUM_ANALOG_AXES] = {
+    1, 2, 3, 4, 9, 10, 11, 12
+  };
+  return axis_index < NUM_ANALOG_AXES ? analog_hardware_ids[axis_index] : 0;
+}
 
 /**
  * @brief Initialisiert den I2C-Bus (400 kHz) und den ADS1115.
@@ -41,7 +76,8 @@ void init_hardware_io(void) {
   Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN, 400000);  // 400 kHz I2C-Takt (Fast Mode)
   Wire.setTimeOut(2);                           // 2 ms Timeout
   
-  if (!ads1.begin(0x48, &Wire)) {
+  ads1_available = ads1.begin(0x48, &Wire);
+  if (!ads1_available) {
     SerialInterface::printError("[HW][ERROR] ADS1115 (0x48) nicht gefunden!");
   } else {
     ads1.setGain(GAIN_TWOTHIRDS);
@@ -49,22 +85,37 @@ void init_hardware_io(void) {
     SerialInterface::printDebug(SerialInterface::Module::Hardware,
                                 "ADS1115 (0x48) erfolgreich gestartet.");
   }
+  ads2_available = ads2.begin(0x49, &Wire);
+  if (!ads2_available) {
+    SerialInterface::printError("[HW][ERROR] ADS1115 (0x49) nicht gefunden!");
+  } else {
+    ads2.setGain(GAIN_TWOTHIRDS);
+    ads2.setDataRate(RATE_ADS1115_860SPS); // Maximale Konvertierungsgeschwindigkeit 860SPS. Alternativ 475 SPS oder 330 SPS, 128SPS
+    SerialInterface::printDebug(SerialInterface::Module::Hardware,
+                                "ADS1115 (0x49) erfolgreich gestartet.");
+  }
   
   load_calibration();
 }
 
 /**
- * @brief Aktualisiert jeweils einen Achsenkanal im Round-Robin Verfahren, um den I2C-Bus nicht zu blockieren.
+ * @brief Aktualisiert jeweils eine Achse im Round-Robin-Verfahren.
  */
 void update_hardware_cache(void) {
   static unsigned long last_cache_update = 0;
-  if (millis() - last_cache_update >= 5) { // Alle 5ms einen Kanal abfragen
+  if (millis() - last_cache_update >= CACHE_UPDATE_INTERVAL_MS) {
     last_cache_update = millis();
     
-    // ADS1115 Einzelkanal-Abfrage (nicht-blockierend verteilt)
-    cached_raw_axes[current_cache_channel] = ads1.readADC_SingleEnded(current_cache_channel);
+    uint8_t hw_id = get_analog_axis_hardware_id(current_cache_channel);
+    const HardwareInputDef& input = AVAILABLE_HARDWARE_INPUTS[hw_id];
+    bool available = input.i2cAddress == 0x48 ? ads1_available : ads2_available;
+    if (available) {
+      Adafruit_ADS1115& ads = input.i2cAddress == 0x48 ? ads1 : ads2;
+      cached_raw_axes[current_cache_channel] =
+          ads.readADC_SingleEnded(input.adsChannel);
+    }
     
-    current_cache_channel = (current_cache_channel + 1) % 4;
+    current_cache_channel = (current_cache_channel + 1) % NUM_ANALOG_AXES;
   }
 }
 
@@ -76,12 +127,9 @@ int16_t read_hardware_raw(uint8_t hw_id) {
     return 0;  
   }
 
-  const HardwareInputDef& input = AVAILABLE_HARDWARE_INPUTS[hw_id];
-
-  if (input.i2cAddress == 0x48) {
-    if (input.adsChannel < 4) {
-      return cached_raw_axes[input.adsChannel];
-    }
+  int8_t axis_index = get_analog_axis_index(hw_id);
+  if (axis_index >= 0) {
+    return cached_raw_axes[(uint8_t)axis_index];
   }
 
   return 0;
@@ -98,7 +146,7 @@ const char* get_hardware_label(uint8_t hw_id) {
 
 void reset_calibration_to_default(void) {
   sysCalibration.magicMarker = 0xCA11BEF2;
-  for (int i = 0; i < 4; i++) {
+  for (int i = 0; i < NUM_ANALOG_AXES; i++) {
     sysCalibration.axes[i].rawMin = 6560;
     sysCalibration.axes[i].rawCenter = 8759;
     sysCalibration.axes[i].rawMax = 10980;
@@ -127,6 +175,29 @@ bool load_calibration(void) {
     return false;
   }
 
+  if (file.size() == sizeof(LegacySystemCalibrationConfig)) {
+    LegacySystemCalibrationConfig legacyCalibration;
+    file.read((uint8_t*)&legacyCalibration, sizeof(legacyCalibration));
+    file.close();
+
+    if (legacyCalibration.magicMarker != 0xCA11BEF2) {
+      reset_calibration_to_default();
+      save_calibration();
+      return true;
+    }
+
+    reset_calibration_to_default();
+    for (uint8_t i = 0; i < 4; i++) {
+      sysCalibration.axes[i] = legacyCalibration.axes[i];
+    }
+    sysCalibration.displayBrightness = legacyCalibration.displayBrightness;
+    sysCalibration.autoDimEnabled = legacyCalibration.autoDimEnabled;
+    memcpy(sysCalibration.senderName, legacyCalibration.senderName,
+           sizeof(sysCalibration.senderName));
+    save_calibration();
+    return true;
+  }
+
   if (file.size() != sizeof(SystemCalibrationConfig)) {
     file.close();
     reset_calibration_to_default();
@@ -145,9 +216,10 @@ bool load_calibration(void) {
 }
 
 uint16_t read_hardware_calibrated_pwm(uint8_t hw_id, int16_t raw_val, uint8_t deadband_pct) {
-  if (hw_id == 0 || hw_id > 4) return 1500; 
+  int8_t axis_index = get_analog_axis_index(hw_id);
+  if (axis_index < 0) return 1500;
   
-  const AnalogCalibration& cal = sysCalibration.axes[hw_id - 1];
+  const AnalogCalibration& cal = sysCalibration.axes[(uint8_t)axis_index];
   int center = cal.rawCenter;
   int min_v = cal.rawMin;
   int max_v = cal.rawMax;

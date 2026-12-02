@@ -34,7 +34,7 @@ Die Firmware erwartet derzeit folgende I²C-Konfiguration:
 | --- | --- |
 | I²C-SDA / I²C-SCL | GPIO 32 / GPIO 25 |
 | I²C-Takt | 400 kHz |
-| ADS1115 für vier analoge Achsen | Adresse `0x48` |
+| Zwei ADS1115 für acht analoge Achsen | Adressen `0x48` und `0x49` |
 | MCP23017-I/O-Erweiterung | Adresse `0x20` |
 | MAX17048-Akku-Monitor | I²C |
 | Display-Hintergrundbeleuchtung | GPIO 27, PWM |

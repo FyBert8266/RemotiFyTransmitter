@@ -31,7 +31,8 @@ struct HardwareInputDef {
   uint8_t adsChannel;  // ADS Kanal
 };
 
-#define NUM_HARDWARE_INPUTS 9
+#define NUM_ANALOG_AXES 8
+#define NUM_HARDWARE_INPUTS 13
 
 // Externe Deklarationen
 extern const HardwareInputDef AVAILABLE_HARDWARE_INPUTS[NUM_HARDWARE_INPUTS];
@@ -46,6 +47,8 @@ void init_hardware_extensions(void);
 void update_hardware_cache(void); // NEU: Asynchroner Cache-Update
 int16_t read_hardware_raw(uint8_t hw_id);
 const char* get_hardware_label(uint8_t hw_id);
+int8_t get_analog_axis_index(uint8_t hw_id);
+uint8_t get_analog_axis_hardware_id(uint8_t axis_index);
 
 // Kalibrierungs-Funktionen
 void init_calibration(void);
