@@ -25,6 +25,7 @@
 #include "espnow_comm.h"
 #include "hardware_io.h"
 #include "core_tasks.h"
+#include "audio_module.h"
 #include "SerialInterface.h"
 
 // Externe Deklarationen der globalen Modellkonfiguration und Multi-Modell-Verwaltung
@@ -68,7 +69,6 @@ static lv_obj_t *lbl_popup_vol_level = NULL;
 // Zustandsvariablen
 static bool drivingAutoMode = true;               // true = Vollautomatik ("D"), false = Sequenziell ("M")
 static uint8_t currentActiveGear = 2;             // Startgang
-static uint8_t currentVolume = 3;                 // Lautstaerke Stufe 1-5
 static volatile bool winchMasterEnabled = true;  // true = Sperrschalter aktiv (Kanal auf 1500 us fixiert)
 static volatile bool winchMovingIn = false;       // Status Einrollen via Touch-Button
 static volatile bool winchMovingOut = false;      // Status Ausrollen via Touch-Button
@@ -180,23 +180,13 @@ static bool has_sound_channel(void) {
 }
 
 /**
- * @brief Aktualisiert die segmentierte Balken- und Stufendarstellung der Lautstaerke auf dem Audio-Button.
- *        Stellt aktive Stufen (1..currentVolume) mit gefuellten Segmenten ('#') und leere Stufen mit ('-') dar.
+ * @brief Aktualisiert die Lautstaerkeanzeige auf dem Audio-Button.
  */
 static void refresh_volume_label(void) {
   if (!lbl_volume_val || !lv_obj_is_valid(lbl_volume_val)) return;
 
-  if (currentVolume < 1) currentVolume = 1;
-  if (currentVolume > 5) currentVolume = 5;
-
-  char bar[8] = {0};
-  for (int v = 1; v <= 5; v++) {
-    bar[v - 1] = (v <= (int)currentVolume) ? '#' : '-';
-  }
-  bar[5] = '\0';
-
   char buf[48];
-  snprintf(buf, sizeof(buf), "AUDIO: [%s] %u/5", bar, (unsigned int)currentVolume);
+  snprintf(buf, sizeof(buf), "AUDIO: %u/20", (unsigned int)get_audio_volume());
   lv_label_set_text(lbl_volume_val, buf);
 }
 
@@ -877,20 +867,19 @@ static void volume_slider_event_cb(lv_event_t *e) {
   if (!slider || !lv_obj_is_valid(slider)) return;
 
   int32_t val = lv_slider_get_value(slider);
-  if (val < 1) val = 1;
-  if (val > 5) val = 5;
-  currentVolume = (uint8_t)val;
+  set_audio_volume((uint8_t)val);
+  uint8_t current_volume = get_audio_volume();
 
   refresh_volume_label();
 
   if (lbl_popup_vol_level && lv_obj_is_valid(lbl_popup_vol_level)) {
     char buf[32];
-    snprintf(buf, sizeof(buf), "Stufe: %u / 5", (unsigned int)currentVolume);
+    snprintf(buf, sizeof(buf), "Stufe: %u / 20", (unsigned int)current_volume);
     lv_label_set_text(lbl_popup_vol_level, buf);
   }
 
   if (SerialInterface::isModuleEnabled(SerialInterface::Module::UI)) {
-  SerialInterface::printDebug(SerialInterface::Module::UI, "[DEBUG] Dashboard Audio-Lautstaerke geaendert auf Stufe: %u / 5\n", (unsigned int)currentVolume);
+  SerialInterface::printDebug(SerialInterface::Module::UI, "[DEBUG] Dashboard Audio-Lautstaerke geaendert auf Stufe: %u / 20\n", (unsigned int)current_volume);
   }
 }
 
@@ -918,14 +907,14 @@ static void volume_bar_event_cb(lv_event_t *e) {
 
   lbl_popup_vol_level = lv_label_create(popup_vol_win);
   char lvl_buf[32];
-  snprintf(lvl_buf, sizeof(lvl_buf), "Stufe: %u / 5", (unsigned int)currentVolume);
+  snprintf(lvl_buf, sizeof(lvl_buf), "Stufe: %u / 20", (unsigned int)get_audio_volume());
   lv_label_set_text(lbl_popup_vol_level, lvl_buf);
   lv_obj_set_style_text_font(lbl_popup_vol_level, &lv_font_montserrat_14, 0);
 
   lv_obj_t *slider_vol = lv_slider_create(popup_vol_win);
   lv_obj_set_width(slider_vol, 260);
-  lv_slider_set_range(slider_vol, 1, 5);
-  lv_slider_set_value(slider_vol, currentVolume, LV_ANIM_OFF);
+  lv_slider_set_range(slider_vol, AUDIO_VOLUME_MIN, AUDIO_VOLUME_MAX);
+  lv_slider_set_value(slider_vol, get_audio_volume(), LV_ANIM_OFF);
   lv_obj_add_event_cb(slider_vol, volume_slider_event_cb, LV_EVENT_VALUE_CHANGED, NULL);
 
   lv_obj_t *btn_close = lv_button_create(popup_vol_win);

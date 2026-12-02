@@ -222,13 +222,14 @@ void build_audio_subtab(lv_obj_t *parent_side_tabview) {
 
   // LautstÃ¤rke-Label
   lbl_volume_val = lv_label_create(tab_audio);
-  lv_label_set_text(lbl_volume_val, "Lautstaerke: 3 / 5");
+  lv_label_set_text_fmt(lbl_volume_val, "Lautstaerke: %u / 20",
+                        (unsigned int)get_audio_volume());
   lv_obj_set_style_text_font(lbl_volume_val, &lv_font_montserrat_12, 0);
 
-  // LautstÃ¤rke-Slider (Stufen 1 bis 5)
+  // LautstÃ¤rke-Slider (Stufen 1 bis 20)
   slider_volume = lv_slider_create(tab_audio);
-  lv_slider_set_range(slider_volume, 1, 5);
-  lv_slider_set_value(slider_volume, 3, LV_ANIM_OFF);
+  lv_slider_set_range(slider_volume, AUDIO_VOLUME_MIN, AUDIO_VOLUME_MAX);
+  lv_slider_set_value(slider_volume, get_audio_volume(), LV_ANIM_OFF);
   lv_obj_set_size(slider_volume, 280, 22);
   lv_obj_add_event_cb(slider_volume, volume_slider_cb, LV_EVENT_VALUE_CHANGED, NULL);
 
@@ -533,8 +534,10 @@ static void auto_dim_switch_cb(lv_event_t *e) {
 static void volume_slider_cb(lv_event_t *e) {
   if (lv_event_get_code(e) == LV_EVENT_VALUE_CHANGED) {
     int32_t vol = lv_slider_get_value(slider_volume);
+    set_audio_volume((uint8_t)vol);
+    vol = get_audio_volume();
     if (lbl_volume_val && lv_obj_is_valid(lbl_volume_val)) {
-      lv_label_set_text_fmt(lbl_volume_val, "Lautstaerke: %d / 5", (int)vol);
+      lv_label_set_text_fmt(lbl_volume_val, "Lautstaerke: %d / 20", (int)vol);
     }
   if (SerialInterface::isModuleEnabled(SerialInterface::Module::System)) {
     SerialInterface::printDebug(SerialInterface::Module::System, "[DEBUG] Lautstaerke Stufe geandert auf: %d\n", (int)vol);
