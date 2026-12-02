@@ -257,6 +257,7 @@ void loop() {
   static unsigned long lastUiUpdate = 0;
   if (millis() - lastUiUpdate > 50) {
     lastUiUpdate = millis();
+    update_channel_config_ui();
 
     // Wenn die Modelle-Seite gerade offen ist oder im Hintergrund aktiv, Countdown/Status aktualisieren
     update_models_page_ui();

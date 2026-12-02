@@ -24,6 +24,7 @@
 #include "dashboard_page.h"
 #include "espnow_comm.h"
 #include "hardware_io.h"
+#include "core_tasks.h"
 #include "SerialInterface.h"
 
 // Externe Deklarationen der globalen Modellkonfiguration und Multi-Modell-Verwaltung
@@ -236,9 +237,17 @@ static void print_vram_status(const char *tag) {
  * @param ch Referenz auf die Kanaldefinition.
  * @return true, wenn der Geber als aktiv/EIN gilt, sonst false.
  */
-static bool read_hardware_light_state(const ChannelConfig &ch) {
+static bool read_hardware_light_state(const ChannelConfig &ch, int channel_idx) {
   uint8_t hw_id = ch.hardwareInputChannel;
   if (hw_id == 0) return false;
+
+  if ((ch.behaviour == BEHAVIOUR_TOGGLE ||
+       ch.behaviour == BEHAVIOUR_LONG_PRESS_TOGGLE) &&
+      get_analog_axis_index(hw_id) < 0 &&
+      get_rotary_encoder_index(hw_id) < 0) {
+    bool active = get_digital_channel_output_state(channel_idx);
+    return ch.invert ? !active : active;
+  }
 
   // Analoge Geber: Auslenkung ueber 50% der kalibrierten Spanne als EIN werten
   if (get_analog_axis_index(hw_id) >= 0) {
@@ -1008,7 +1017,7 @@ void update_dashboard_ui(void) {
   if (cfg && !pairedConfigEmpty) {
     for (int i = 0; i < ch_count; i++) {
       if (light_is_hw_driven[i] && light_widgets[i] != NULL && lv_obj_is_valid(light_widgets[i])) {
-        bool hw_on = read_hardware_light_state(cfg->channels[i]);
+        bool hw_on = read_hardware_light_state(cfg->channels[i], i);
         if (hw_on) {
           lv_obj_add_state(light_widgets[i], LV_STATE_CHECKED);
         } else {

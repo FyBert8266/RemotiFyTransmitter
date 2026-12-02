@@ -50,7 +50,8 @@ enum ChannelBehaviour : uint8_t {
   BEHAVIOUR_RESTORE_ZERO = 0,
   BEHAVIOUR_STICK,
   BEHAVIOUR_MOMENTARY,
-  BEHAVIOUR_TOGGLE 
+  BEHAVIOUR_TOGGLE,
+  BEHAVIOUR_LONG_PRESS_TOGGLE
 };
 
 enum CurveType : uint8_t { 
@@ -90,7 +91,7 @@ struct __attribute__((packed)) ChannelConfig {
   uint8_t invert : 1;
   uint8_t behaviourIsChannel : 1;
   uint8_t reserved : 6;
-  uint8_t reserved2;
+  uint8_t increment;          // Inkrement in PWM-Einheiten pro Encoderschritt bzw. 15-ms-Stickzyklus
   char states[32];          // Kommagetrennte Liste der Zustaende (z.B. "R2,R1,N,1,2,3,4,5,6" fuer Ganganzeigen)
 };
 

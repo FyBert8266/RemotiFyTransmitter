@@ -20,4 +20,25 @@
  */
 uint16_t calculateProcessedChannelValue(const ModelConfig &config, int channel_idx, uint16_t raw_pwm);
 
+/**
+ * @brief Berechnet einen Vorschauwert ohne den Echtzeit-Filterzustand zu veraendern.
+ */
+uint16_t previewProcessedChannelValue(const ChannelConfig &channel,
+                                      uint16_t raw_pwm,
+                                      uint16_t previous_output);
+
+/**
+ * @brief Liefert den zuletzt berechneten Kanal-Ausgabewert fuer eine Live-Vorschau.
+ * @param channel_idx Kanalindex.
+ * @return Letzter PWM-Ausgabewert oder 1500 bei ungueltigem Index.
+ */
+uint16_t getLatestProcessedChannelValue(int channel_idx);
+
+/**
+ * @brief Liefert den zuletzt an die Kanalverarbeitung uebergebenen PWM-Eingang.
+ * @param channel_idx Kanalindex.
+ * @return Letzter Hardware-Eingangswert oder 1500 bei ungueltigem Index.
+ */
+uint16_t getLatestRawChannelInputValue(int channel_idx);
+
 #endif // CHANNEL_PROCESSOR_H

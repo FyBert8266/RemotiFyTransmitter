@@ -16,6 +16,8 @@
 #include "model_page.h"
 #include "channel_subpage.h"
 #include "dashboard_page.h"
+#include "channel_processor.h"
+#include "core_tasks.h"
 
 // ============================================================
 // GLOBALE STATUSVARIABLEN & UI-REFERENZEN
@@ -44,6 +46,35 @@ lv_obj_t *sl_curve_gain = NULL;
 lv_obj_t *lbl_curve_gain_val = NULL;
 lv_obj_t *dd_failsafe_type = NULL;
 lv_obj_t *ta_failsafe_val = NULL;
+static lv_obj_t *sb_increment = NULL;
+static lv_obj_t *lbl_states_control = NULL;
+static lv_obj_t *lbl_deadband_control = NULL;
+static lv_obj_t *row_deadband_control = NULL;
+static lv_obj_t *lbl_increment_control = NULL;
+static lv_obj_t *row_increment_control = NULL;
+static lv_obj_t *tab_setup_damping_control = NULL;
+static lv_obj_t *tab_setup_curves_control = NULL;
+static lv_obj_t *sl_damping_input = NULL;
+static lv_obj_t *sl_damping_output = NULL;
+static lv_obj_t *sl_curve_input = NULL;
+static lv_obj_t *sl_curve_output = NULL;
+static int preview_channel_index = -1;
+static uint8_t preview_hardware_input = 0xFF;
+static uint8_t preview_channel_type = 0xFF;
+static uint8_t preview_behaviour = 0xFF;
+static float preview_stick_target = 1500.0f;
+static uint16_t preview_output = 1500;
+static unsigned long preview_update_ms = 0;
+static bool preview_button_down = false;
+static bool preview_button_candidate_down = false;
+static unsigned long preview_button_candidate_since_ms = 0;
+static unsigned long preview_button_pressed_since_ms = 0;
+static bool preview_button_latched_on_press = false;
+static bool preview_long_press_handled = false;
+static bool preview_toggle_state = false;
+static bool preview_state_initialized = false;
+static const unsigned long PREVIEW_BUTTON_DEBOUNCE_MS = 30;
+static const unsigned long PREVIEW_LONG_PRESS_THRESHOLD_MS = 2000;
 
 static lv_obj_t *mbox_chan_delete_confirm = NULL;
 static lv_obj_t *mbox_cancel_confirm = NULL;
@@ -66,8 +97,14 @@ static void kb_event_cb(lv_event_t *e);
 static void delete_channel_cb(lv_event_t *e);
 static void btn_cancel_detail_cb(lv_event_t *e);
 static void curve_gain_slider_cb(lv_event_t *e);
+static void channel_type_changed_cb(lv_event_t *e);
+static void hardware_input_changed_cb(lv_event_t *e);
+static void behaviour_changed_cb(lv_event_t *e);
+static void failsafe_type_changed_cb(lv_event_t *e);
 static void spinbox_btn_cb(lv_event_t *e);
 static void print_memory_status(const char *tag);
+static void refresh_channel_control_states(void);
+static void update_increment_control_state(void);
 static void cleanup_channel_config_page(void);
 static void execute_delete_channel_async_cb(void *arg);
 static void execute_cancel_detail_async_cb(void *arg);
@@ -183,6 +220,19 @@ static void cleanup_channel_config_page(void) {
   lbl_curve_gain_val = NULL;
   dd_failsafe_type = NULL;
   ta_failsafe_val = NULL;
+  sb_increment = NULL;
+  lbl_states_control = NULL;
+  lbl_deadband_control = NULL;
+  row_deadband_control = NULL;
+  lbl_increment_control = NULL;
+  row_increment_control = NULL;
+  tab_setup_damping_control = NULL;
+  tab_setup_curves_control = NULL;
+  sl_damping_input = NULL;
+  sl_damping_output = NULL;
+  sl_curve_input = NULL;
+  sl_curve_output = NULL;
+  preview_state_initialized = false;
 
   if (SerialInterface::isModuleEnabled(SerialInterface::Module::Channels)) {
   SerialInterface::printDebug(SerialInterface::Module::Channels, "[DEBUG] Kanal-Konfigurationsseite vollstaendig vom Heap bereinigt.");
@@ -332,6 +382,146 @@ static void mbox_delete_channel_confirm_cb(lv_event_t *e) {
 
 #pragma region KEYBOARD_AND_CALLBACKS
 
+static void set_ui_tree_enabled(lv_obj_t *obj, bool enabled) {
+  if (!obj || !lv_obj_is_valid(obj)) return;
+  if (enabled) lv_obj_clear_state(obj, LV_STATE_DISABLED);
+  else lv_obj_add_state(obj, LV_STATE_DISABLED);
+
+  uint32_t child_count = lv_obj_get_child_count(obj);
+  for (uint32_t i = 0; i < child_count; i++) {
+    set_ui_tree_enabled(lv_obj_get_child(obj, i), enabled);
+  }
+}
+
+static uint8_t get_selected_hardware_input_id(void) {
+  if (!dd_hardware_input || !lv_obj_is_valid(dd_hardware_input)) return 0;
+  return get_hardware_input_id_for_option(
+      lv_dropdown_get_selected(dd_hardware_input));
+}
+
+static void refresh_channel_control_states(void) {
+  if (active_channel_idx < 0 ||
+      active_channel_idx >= (int)currentConfig.channelCount ||
+      active_channel_idx >= MAX_CHANNELS ||
+      !dd_chan_behave || !lv_obj_is_valid(dd_chan_behave)) {
+    return;
+  }
+
+  ChannelConfig &chan = currentConfig.channels[active_channel_idx];
+  uint8_t hw_id = get_selected_hardware_input_id();
+  int8_t rotary_index = get_rotary_encoder_index(hw_id);
+  bool analog_input = get_analog_axis_index(hw_id) >= 0;
+  uint8_t channel_type = dd_chan_type && lv_obj_is_valid(dd_chan_type)
+      ? lv_dropdown_get_selected(dd_chan_type) : chan.type;
+  uint8_t selected_behaviour = chan.behaviour;
+
+  if (rotary_index >= 0) {
+    lv_dropdown_set_options(dd_chan_behave,
+        channel_type == TYPE_MULTI_STATE ? "Rotation" : "Increment");
+    lv_dropdown_set_selected(dd_chan_behave, 0);
+    lv_obj_add_state(dd_chan_behave, LV_STATE_DISABLED);
+  } else if (analog_input) {
+    lv_dropdown_set_options(dd_chan_behave, "ResZero\nStick");
+    lv_dropdown_set_selected(dd_chan_behave,
+        selected_behaviour == BEHAVIOUR_STICK ? 1 : 0);
+    lv_obj_clear_state(dd_chan_behave, LV_STATE_DISABLED);
+  } else if (hw_id > 0 && hw_id < NUM_HARDWARE_INPUTS) {
+    lv_dropdown_set_options(dd_chan_behave,
+        "Momentary\nToggle\nLangdruck-Rastung");
+    uint8_t selected_option =
+        selected_behaviour == BEHAVIOUR_LONG_PRESS_TOGGLE ? 2 :
+        selected_behaviour == BEHAVIOUR_TOGGLE ? 1 : 0;
+    lv_dropdown_set_selected(dd_chan_behave, selected_option);
+    lv_obj_clear_state(dd_chan_behave, LV_STATE_DISABLED);
+  } else {
+    lv_dropdown_set_options(dd_chan_behave, "Momentary\nToggle");
+    lv_dropdown_set_selected(dd_chan_behave,
+        selected_behaviour == BEHAVIOUR_TOGGLE ? 1 : 0);
+    lv_obj_clear_state(dd_chan_behave, LV_STATE_DISABLED);
+  }
+
+  if (lbl_states_control) {
+    set_ui_tree_enabled(lbl_states_control, channel_type == TYPE_MULTI_STATE);
+  }
+  if (ta_states) {
+    if (channel_type == TYPE_MULTI_STATE) lv_obj_clear_state(ta_states, LV_STATE_DISABLED);
+    else lv_obj_add_state(ta_states, LV_STATE_DISABLED);
+  }
+  if (tab_setup_damping_control) {
+    set_ui_tree_enabled(tab_setup_damping_control, channel_type == TYPE_ANALOG);
+  }
+  if (tab_setup_curves_control) {
+    set_ui_tree_enabled(tab_setup_curves_control, channel_type == TYPE_ANALOG);
+  }
+  if (lbl_deadband_control) {
+    if (analog_input) lv_obj_clear_state(lbl_deadband_control, LV_STATE_DISABLED);
+    else lv_obj_add_state(lbl_deadband_control, LV_STATE_DISABLED);
+  }
+  if (row_deadband_control) {
+    set_ui_tree_enabled(row_deadband_control, analog_input);
+  }
+
+  update_increment_control_state();
+
+  bool failsafe_value_enabled = dd_failsafe_type &&
+      lv_obj_is_valid(dd_failsafe_type) &&
+      lv_dropdown_get_selected(dd_failsafe_type) == FAILSAFE_VALUE;
+  if (ta_failsafe_val && lv_obj_is_valid(ta_failsafe_val)) {
+    if (failsafe_value_enabled) lv_obj_clear_state(ta_failsafe_val, LV_STATE_DISABLED);
+    else lv_obj_add_state(ta_failsafe_val, LV_STATE_DISABLED);
+  }
+}
+
+static void update_increment_control_state(void) {
+  if (!dd_chan_behave || !lv_obj_is_valid(dd_chan_behave) ||
+      !dd_chan_type || !lv_obj_is_valid(dd_chan_type)) {
+    return;
+  }
+  uint8_t hw_id = get_selected_hardware_input_id();
+  int8_t rotary_index = get_rotary_encoder_index(hw_id);
+  bool analog_input = get_analog_axis_index(hw_id) >= 0;
+  uint8_t channel_type = lv_dropdown_get_selected(dd_chan_type);
+  bool increment_enabled =
+      (analog_input && lv_dropdown_get_selected(dd_chan_behave) == 1) ||
+      (rotary_index >= 0 && channel_type == TYPE_ANALOG);
+  if (lbl_increment_control) {
+    set_ui_tree_enabled(lbl_increment_control, increment_enabled);
+  }
+  if (row_increment_control) {
+    set_ui_tree_enabled(row_increment_control, increment_enabled);
+  }
+}
+
+static void channel_type_changed_cb(lv_event_t *e) {
+  if (lv_event_get_code(e) == LV_EVENT_VALUE_CHANGED) {
+    refresh_channel_control_states();
+  }
+}
+
+static void hardware_input_changed_cb(lv_event_t *e) {
+  if (lv_event_get_code(e) == LV_EVENT_VALUE_CHANGED) {
+    refresh_channel_control_states();
+  }
+}
+
+static void behaviour_changed_cb(lv_event_t *e) {
+  if (lv_event_get_code(e) == LV_EVENT_VALUE_CHANGED) {
+    update_increment_control_state();
+  }
+}
+
+static void failsafe_type_changed_cb(lv_event_t *e) {
+  if (lv_event_get_code(e) == LV_EVENT_VALUE_CHANGED &&
+      dd_failsafe_type && lv_obj_is_valid(dd_failsafe_type) &&
+      ta_failsafe_val && lv_obj_is_valid(ta_failsafe_val)) {
+    if (lv_dropdown_get_selected(dd_failsafe_type) == FAILSAFE_VALUE) {
+      lv_obj_clear_state(ta_failsafe_val, LV_STATE_DISABLED);
+    } else {
+      lv_obj_add_state(ta_failsafe_val, LV_STATE_DISABLED);
+    }
+  }
+}
+
 static void curve_gain_slider_cb(lv_event_t *e) {
   if (lv_event_get_code(e) == LV_EVENT_VALUE_CHANGED) {
     int32_t val = lv_slider_get_value((lv_obj_t *)lv_event_get_target(e));
@@ -365,7 +555,13 @@ static void kb_preview_sync_cb(lv_event_t *e) {
     if (active_target_ta == sb_const_min) {
       min_limit = -100;
       max_limit = 0;
-    } else if (active_target_ta == sb_const_max || active_target_ta == sb_damp_fwd || active_target_ta == sb_damp_ret) {
+    } else if (active_target_ta == sb_increment) {
+      min_limit = 1;
+      max_limit = 100;
+    } else if (active_target_ta == sb_const_max) {
+      min_limit = 0;
+      max_limit = 100;
+    } else if (active_target_ta == sb_damp_fwd || active_target_ta == sb_damp_ret) {
       min_limit = 0;
       max_limit = 100;
     } else if (active_target_ta == ta_failsafe_val) {
@@ -493,9 +689,26 @@ static void back_and_save_cb(lv_event_t *e) {
     if (ta_states && lv_obj_is_valid(ta_states)) snprintf(chan.states, sizeof(chan.states), "%s", lv_textarea_get_text(ta_states));
     
     // Verhalten uebernehmen
-    if (dd_chan_behave && lv_obj_is_valid(dd_chan_behave)) chan.behaviour = lv_dropdown_get_selected(dd_chan_behave);
+    uint8_t selected_hw_id = chan.hardwareInputChannel;
+    if (dd_hardware_input && lv_obj_is_valid(dd_hardware_input)) {
+      selected_hw_id = get_hardware_input_id_for_option(
+          lv_dropdown_get_selected(dd_hardware_input));
+    }
+    if (dd_chan_behave && lv_obj_is_valid(dd_chan_behave) &&
+        get_rotary_encoder_index(selected_hw_id) < 0) {
+      bool analog_input = get_analog_axis_index(selected_hw_id) >= 0;
+      uint8_t selection = lv_dropdown_get_selected(dd_chan_behave);
+      chan.behaviour = analog_input
+          ? (selection == 1 ? BEHAVIOUR_STICK : BEHAVIOUR_RESTORE_ZERO)
+          : (selected_hw_id > 0 && selected_hw_id < NUM_HARDWARE_INPUTS &&
+             selection == 2 ? BEHAVIOUR_LONG_PRESS_TOGGLE
+             : (selection == 1 ? BEHAVIOUR_TOGGLE : BEHAVIOUR_MOMENTARY));
+    }
     if (sw_invert && lv_obj_is_valid(sw_invert)) chan.invert = lv_obj_has_state(sw_invert, LV_STATE_CHECKED);
     if (sw_behave_is_chan && lv_obj_is_valid(sw_behave_is_chan)) chan.behaviourIsChannel = lv_obj_has_state(sw_behave_is_chan, LV_STATE_CHECKED);
+    if (sb_increment && lv_obj_is_valid(sb_increment)) {
+      chan.increment = (uint8_t)lv_spinbox_get_value(sb_increment);
+    }
     
     // Trim & Limits uebernehmen
     if (sb_trim && lv_obj_is_valid(sb_trim)) chan.trim = (int16_t)lv_spinbox_get_value(sb_trim);
@@ -504,8 +717,12 @@ static void back_and_save_cb(lv_event_t *e) {
     if (sb_deadband && lv_obj_is_valid(sb_deadband)) chan.deadband = (uint8_t)lv_spinbox_get_value(sb_deadband);
     
     // Daempfung uebernehmen
-    if (sb_damp_fwd && lv_obj_is_valid(sb_damp_fwd)) chan.dampingForward = (uint8_t)lv_spinbox_get_value(sb_damp_fwd);
-    if (sb_damp_ret && lv_obj_is_valid(sb_damp_ret)) chan.dampingReturn = (uint8_t)lv_spinbox_get_value(sb_damp_ret);
+    if (sb_damp_fwd && lv_obj_is_valid(sb_damp_fwd)) {
+      chan.dampingForward = (uint8_t)lv_spinbox_get_value(sb_damp_fwd);
+    }
+    if (sb_damp_ret && lv_obj_is_valid(sb_damp_ret)) {
+      chan.dampingReturn = (uint8_t)lv_spinbox_get_value(sb_damp_ret);
+    }
     
     // Kurven uebernehmen
     if (dd_curve_type && lv_obj_is_valid(dd_curve_type)) chan.curveType = lv_dropdown_get_selected(dd_curve_type);
@@ -513,7 +730,9 @@ static void back_and_save_cb(lv_event_t *e) {
     
     // Failsafe uebernehmen
     if (dd_failsafe_type && lv_obj_is_valid(dd_failsafe_type)) chan.failsafeType = lv_dropdown_get_selected(dd_failsafe_type);
-    if (ta_failsafe_val && lv_obj_is_valid(ta_failsafe_val)) chan.failsafeValue = (int16_t)atoi(lv_textarea_get_text(ta_failsafe_val));
+    if (ta_failsafe_val && lv_obj_is_valid(ta_failsafe_val)) {
+      chan.failsafeValue = (int16_t)atoi(lv_textarea_get_text(ta_failsafe_val));
+    }
 
     sync_channel_change_to_connected_model();
   }
@@ -522,6 +741,218 @@ static void back_and_save_cb(lv_event_t *e) {
 }
 
 #pragma endregion
+
+void update_channel_config_ui(void) {
+  if (!is_config_page_open || active_channel_idx < 0 ||
+      active_channel_idx >= (int)currentConfig.channelCount ||
+      active_channel_idx >= MAX_CHANNELS ||
+      !dd_hardware_input || !lv_obj_is_valid(dd_hardware_input)) {
+    return;
+  }
+
+  ChannelConfig preview_channel = currentConfig.channels[active_channel_idx];
+  uint8_t hw_id = get_selected_hardware_input_id();
+  preview_channel.hardwareInputChannel = hw_id;
+  if (dd_chan_type && lv_obj_is_valid(dd_chan_type)) {
+    preview_channel.type = lv_dropdown_get_selected(dd_chan_type);
+  }
+  if (sw_invert && lv_obj_is_valid(sw_invert)) {
+    preview_channel.invert = lv_obj_has_state(sw_invert, LV_STATE_CHECKED);
+  }
+  if (sb_increment && lv_obj_is_valid(sb_increment)) {
+    preview_channel.increment = (uint8_t)lv_spinbox_get_value(sb_increment);
+  }
+  if (sb_trim && lv_obj_is_valid(sb_trim)) {
+    preview_channel.trim = (int8_t)lv_spinbox_get_value(sb_trim);
+  }
+  if (sb_const_min && lv_obj_is_valid(sb_const_min)) {
+    preview_channel.constrainMin = (int8_t)lv_spinbox_get_value(sb_const_min);
+  }
+  if (sb_const_max && lv_obj_is_valid(sb_const_max)) {
+    preview_channel.constrainMax = (int8_t)lv_spinbox_get_value(sb_const_max);
+  }
+  if (sb_deadband && lv_obj_is_valid(sb_deadband)) {
+    preview_channel.deadband = (uint8_t)lv_spinbox_get_value(sb_deadband);
+  }
+  if (sb_damp_fwd && lv_obj_is_valid(sb_damp_fwd)) {
+    preview_channel.dampingForward = (uint8_t)lv_spinbox_get_value(sb_damp_fwd);
+  }
+  if (sb_damp_ret && lv_obj_is_valid(sb_damp_ret)) {
+    preview_channel.dampingReturn = (uint8_t)lv_spinbox_get_value(sb_damp_ret);
+  }
+  if (dd_curve_type && lv_obj_is_valid(dd_curve_type)) {
+    preview_channel.curveType = lv_dropdown_get_selected(dd_curve_type);
+  }
+  if (sl_curve_gain && lv_obj_is_valid(sl_curve_gain)) {
+    preview_channel.curveGain = (int8_t)lv_slider_get_value(sl_curve_gain);
+  }
+
+  int8_t rotary_index = get_rotary_encoder_index(hw_id);
+  bool analog_input = get_analog_axis_index(hw_id) >= 0;
+  if (rotary_index < 0 && dd_chan_behave && lv_obj_is_valid(dd_chan_behave)) {
+    uint8_t selection = lv_dropdown_get_selected(dd_chan_behave);
+    preview_channel.behaviour = analog_input
+        ? (selection == 1 ? BEHAVIOUR_STICK : BEHAVIOUR_RESTORE_ZERO)
+        : (hw_id > 0 && hw_id < NUM_HARDWARE_INPUTS && selection == 2
+            ? BEHAVIOUR_LONG_PRESS_TOGGLE
+            : (selection == 1 ? BEHAVIOUR_TOGGLE : BEHAVIOUR_MOMENTARY));
+  }
+
+  bool preview_reset = !preview_state_initialized ||
+      preview_channel_index != active_channel_idx ||
+      preview_hardware_input != hw_id ||
+      preview_channel_type != preview_channel.type ||
+      preview_behaviour != preview_channel.behaviour;
+  unsigned long now = millis();
+  if (preview_reset) {
+    const ChannelConfig &saved_channel = currentConfig.channels[active_channel_idx];
+    bool same_saved_input = saved_channel.hardwareInputChannel == hw_id;
+    uint16_t latest_output = getLatestProcessedChannelValue(active_channel_idx);
+    preview_output = latest_output >= 1000 && latest_output <= 2000
+        ? latest_output : 1500;
+    uint16_t latest_input = getLatestRawChannelInputValue(active_channel_idx);
+    preview_stick_target = same_saved_input &&
+        saved_channel.behaviour == BEHAVIOUR_STICK &&
+        latest_input >= 1000 && latest_input <= 2000
+        ? (float)latest_input : 1500.0f;
+    preview_button_down = read_hardware_raw(hw_id) != 0;
+    preview_button_candidate_down = preview_button_down;
+    preview_button_candidate_since_ms = now;
+    preview_button_pressed_since_ms = now;
+    preview_button_latched_on_press = false;
+    preview_long_press_handled = false;
+    preview_toggle_state = same_saved_input &&
+        (saved_channel.behaviour == BEHAVIOUR_TOGGLE ||
+         saved_channel.behaviour == BEHAVIOUR_LONG_PRESS_TOGGLE) &&
+        get_digital_toggle_state(active_channel_idx);
+    preview_button_latched_on_press = preview_toggle_state;
+    preview_channel_index = active_channel_idx;
+    preview_hardware_input = hw_id;
+    preview_channel_type = preview_channel.type;
+    preview_behaviour = preview_channel.behaviour;
+    preview_update_ms = now;
+    preview_state_initialized = true;
+  }
+
+  uint16_t input_pwm = 1500;
+  uint16_t raw_pwm = 1500;
+  int8_t axis_index = get_analog_axis_index(hw_id);
+  if (axis_index >= 0) {
+    int16_t raw_value = read_hardware_raw(hw_id);
+    input_pwm = read_hardware_calibrated_pwm(
+        hw_id, raw_value, preview_channel.deadband);
+    raw_pwm = input_pwm;
+    if (preview_channel.behaviour == BEHAVIOUR_STICK) {
+      unsigned long elapsed_ms = now - preview_update_ms;
+      if (elapsed_ms > 60) elapsed_ms = 60;
+      preview_update_ms = now;
+      int16_t input_percent = read_hardware_calibrated_percent(
+          hw_id, raw_value, preview_channel.deadband);
+      uint8_t increment = preview_channel.increment > 0
+          ? preview_channel.increment : 20;
+      preview_stick_target += ((float)input_percent * (float)increment *
+                               (float)elapsed_ms) / 1500.0f;
+      if (preview_stick_target < 1000.0f) preview_stick_target = 1000.0f;
+      if (preview_stick_target > 2000.0f) preview_stick_target = 2000.0f;
+      raw_pwm = (uint16_t)roundf(preview_stick_target);
+    }
+  } else if (rotary_index >= 0) {
+    uint16_t latest_input = getLatestRawChannelInputValue(active_channel_idx);
+    const ChannelConfig &saved_channel = currentConfig.channels[active_channel_idx];
+    if (saved_channel.hardwareInputChannel == hw_id) {
+      uint8_t previous_increment = saved_channel.increment > 0
+          ? saved_channel.increment : 20;
+      int32_t steps = ((int32_t)latest_input - 1500) / previous_increment;
+      int32_t adjusted_input = 1500 +
+          steps * (preview_channel.increment > 0 ? preview_channel.increment : 20);
+      if (adjusted_input < 1000) adjusted_input = 1000;
+      if (adjusted_input > 2000) adjusted_input = 2000;
+      input_pwm = (uint16_t)adjusted_input;
+    } else {
+      input_pwm = 1500;
+    }
+    raw_pwm = input_pwm;
+  } else if (hw_id > 0) {
+    bool button_down = read_hardware_raw(hw_id) != 0;
+    input_pwm = button_down ? 2000 : 1000;
+    if (preview_channel.behaviour == BEHAVIOUR_TOGGLE ||
+        preview_channel.behaviour == BEHAVIOUR_LONG_PRESS_TOGGLE) {
+      if (button_down != preview_button_candidate_down) {
+        preview_button_candidate_down = button_down;
+        preview_button_candidate_since_ms = now;
+      }
+
+      if (preview_button_candidate_down != preview_button_down &&
+          now - preview_button_candidate_since_ms >=
+              PREVIEW_BUTTON_DEBOUNCE_MS) {
+        preview_button_down = preview_button_candidate_down;
+        if (preview_button_down) {
+          preview_button_pressed_since_ms =
+              preview_button_candidate_since_ms;
+          preview_button_latched_on_press = preview_toggle_state;
+          preview_long_press_handled = false;
+          if (preview_channel.behaviour == BEHAVIOUR_TOGGLE) {
+            preview_toggle_state = !preview_toggle_state;
+          }
+        } else if (preview_channel.behaviour ==
+                   BEHAVIOUR_LONG_PRESS_TOGGLE) {
+          unsigned long press_duration =
+              preview_button_candidate_since_ms -
+              preview_button_pressed_since_ms;
+          if (press_duration > PREVIEW_LONG_PRESS_THRESHOLD_MS) {
+            if (!preview_long_press_handled) {
+              preview_toggle_state = !preview_button_latched_on_press;
+              preview_long_press_handled = true;
+            }
+          } else if (preview_button_latched_on_press) {
+            preview_toggle_state = false;
+          }
+        }
+      }
+
+      if (preview_channel.behaviour == BEHAVIOUR_LONG_PRESS_TOGGLE) {
+        if (button_down && preview_button_down &&
+            !preview_long_press_handled &&
+            now - preview_button_pressed_since_ms >
+                PREVIEW_LONG_PRESS_THRESHOLD_MS) {
+          preview_toggle_state = !preview_button_latched_on_press;
+          preview_long_press_handled = true;
+        }
+        bool output_high =
+            (preview_button_down && !preview_long_press_handled &&
+             !preview_button_latched_on_press) || preview_toggle_state;
+        raw_pwm = output_high ? 2000 : 1000;
+      } else {
+        raw_pwm = preview_toggle_state ? 2000 : 1000;
+      }
+    } else {
+      preview_button_down = button_down;
+      preview_button_candidate_down = button_down;
+      preview_button_candidate_since_ms = now;
+      raw_pwm = input_pwm;
+    }
+  } else {
+    input_pwm = getLatestRawChannelInputValue(active_channel_idx);
+    raw_pwm = input_pwm;
+  }
+
+  if (preview_channel.invert) input_pwm = (uint16_t)(3000 - input_pwm);
+  uint16_t output_pwm = previewProcessedChannelValue(
+      preview_channel, raw_pwm, preview_output);
+  preview_output = output_pwm;
+  if (sl_damping_input && lv_obj_is_valid(sl_damping_input)) {
+    lv_slider_set_value(sl_damping_input, input_pwm, LV_ANIM_OFF);
+  }
+  if (sl_damping_output && lv_obj_is_valid(sl_damping_output)) {
+    lv_slider_set_value(sl_damping_output, output_pwm, LV_ANIM_OFF);
+  }
+  if (sl_curve_input && lv_obj_is_valid(sl_curve_input)) {
+    lv_slider_set_value(sl_curve_input, input_pwm, LV_ANIM_OFF);
+  }
+  if (sl_curve_output && lv_obj_is_valid(sl_curve_output)) {
+    lv_slider_set_value(sl_curve_output, output_pwm, LV_ANIM_OFF);
+  }
+}
 
 #pragma region PAGE_BUILD
 
@@ -653,6 +1084,7 @@ void open_channel_config_page(int channel_idx) {
   lv_dropdown_set_selected(dd_chan_type, chan.type);
   lv_obj_set_size(dd_chan_type, 140, 30);
   lv_obj_set_grid_cell(dd_chan_type, LV_GRID_ALIGN_END, 1, 1, LV_GRID_ALIGN_CENTER, 1, 1);
+  lv_obj_add_event_cb(dd_chan_type, channel_type_changed_cb, LV_EVENT_VALUE_CHANGED, NULL);
   
   lv_obj_t *list_type = lv_dropdown_get_list(dd_chan_type);
   if (list_type) lv_obj_set_style_max_height(list_type, 110, 0);
@@ -683,14 +1115,15 @@ void open_channel_config_page(int channel_idx) {
   lv_dropdown_set_selected(dd_hardware_input, selected_input);
   lv_obj_set_size(dd_hardware_input, 140, 30);
   lv_obj_set_grid_cell(dd_hardware_input, LV_GRID_ALIGN_END, 1, 1, LV_GRID_ALIGN_CENTER, 2, 1);
+  lv_obj_add_event_cb(dd_hardware_input, hardware_input_changed_cb, LV_EVENT_VALUE_CHANGED, NULL);
   
   lv_obj_t *hw_list = lv_dropdown_get_list(dd_hardware_input);
   if (hw_list) lv_obj_set_style_max_height(hw_list, 110, 0);
 
   // Zeile 3: Multi-State Zustaende Textfeld (z.B. fuer Ganganzeige R,N,1,2,3,4,5,6)
-  lv_obj_t *lbl_states = lv_label_create(tab_setup_kopfdaten);
-  lv_label_set_text(lbl_states, "Zustaende:");
-  lv_obj_set_grid_cell(lbl_states, LV_GRID_ALIGN_START, 0, 1, LV_GRID_ALIGN_CENTER, 3, 1);
+  lbl_states_control = lv_label_create(tab_setup_kopfdaten);
+  lv_label_set_text(lbl_states_control, "Zustaende:");
+  lv_obj_set_grid_cell(lbl_states_control, LV_GRID_ALIGN_START, 0, 1, LV_GRID_ALIGN_CENTER, 3, 1);
 
   ta_states = lv_textarea_create(tab_setup_kopfdaten);
   lv_textarea_set_one_line(ta_states, true);
@@ -714,10 +1147,12 @@ void open_channel_config_page(int channel_idx) {
   lv_obj_set_grid_cell(lbl3, LV_GRID_ALIGN_START, 0, 1, LV_GRID_ALIGN_CENTER, 0, 1);
 
   dd_chan_behave = lv_dropdown_create(tab_setup_verhalten);
-  lv_dropdown_set_options(dd_chan_behave, "ResZero\nStick\nMomentary\nToggle");
-  lv_dropdown_set_selected(dd_chan_behave, chan.behaviour);
+  lv_dropdown_set_options(dd_chan_behave, "ResZero\nStick");
+  lv_dropdown_set_selected(dd_chan_behave,
+      chan.behaviour == BEHAVIOUR_STICK ? 1 : 0);
   lv_obj_set_size(dd_chan_behave, 140, 30);
   lv_obj_set_grid_cell(dd_chan_behave, LV_GRID_ALIGN_END, 1, 1, LV_GRID_ALIGN_CENTER, 0, 1);
+  lv_obj_add_event_cb(dd_chan_behave, behaviour_changed_cb, LV_EVENT_VALUE_CHANGED, NULL);
   
   lv_obj_t *list_behave = lv_dropdown_get_list(dd_chan_behave);
   if (list_behave) lv_obj_set_style_max_height(list_behave, 110, 0);
@@ -780,21 +1215,50 @@ void open_channel_config_page(int channel_idx) {
     lv_obj_center(lbl_min_##sb_obj); \
     lv_obj_add_event_cb(btn_min_##sb_obj, spinbox_btn_cb, LV_EVENT_ALL, (void *)2);
 
+  CREATE_DETAIL_SPINBOX(tab_setup_verhalten, sb_increment, "Inkrement:", 3, 1, 100,
+      chan.increment > 0 ? chan.increment : 20);
+  lbl_increment_control = lbl_sb_increment;
+  row_increment_control = cont_sb_increment;
+
   // --- TAB 3: Trim/Limits ---
   lv_obj_set_grid_dsc_array(tab_setup_trim, col_dsc, row_dsc);
   CREATE_DETAIL_SPINBOX(tab_setup_trim, sb_trim, "Trim:", 0, -100, 100, chan.trim);
   CREATE_DETAIL_SPINBOX(tab_setup_trim, sb_const_min, "Limit-:", 1, -100, 0, chan.constrainMin);
   CREATE_DETAIL_SPINBOX(tab_setup_trim, sb_const_max, "Limit+:", 2, 0, 100, chan.constrainMax);
   CREATE_DETAIL_SPINBOX(tab_setup_trim, sb_deadband, "Totbereich %:", 3, 0, 50, chan.deadband);
+  lbl_deadband_control = lbl_sb_deadband;
+  row_deadband_control = cont_sb_deadband;
 
   // --- TAB 4: Daempfung ---
+  tab_setup_damping_control = tab_setup_daempfung;
   lv_obj_set_grid_dsc_array(tab_setup_daempfung, col_dsc, row_dsc);
   CREATE_DETAIL_SPINBOX(tab_setup_daempfung, sb_damp_fwd, "Damp Fwd:", 0, 0, 100, chan.dampingForward);
   CREATE_DETAIL_SPINBOX(tab_setup_daempfung, sb_damp_ret, "Damp Ret:", 1, 0, 100, chan.dampingReturn);
 
+  lv_obj_t *lbl_damping_input = lv_label_create(tab_setup_daempfung);
+  lv_label_set_text(lbl_damping_input, "Hardware-Input:");
+  lv_obj_set_grid_cell(lbl_damping_input, LV_GRID_ALIGN_START, 0, 1, LV_GRID_ALIGN_CENTER, 2, 1);
+  sl_damping_input = lv_slider_create(tab_setup_daempfung);
+  lv_slider_set_range(sl_damping_input, 1000, 2000);
+  lv_slider_set_value(sl_damping_input, 1500, LV_ANIM_OFF);
+  lv_obj_set_width(sl_damping_input, 180);
+  lv_obj_set_clickable(sl_damping_input, false);
+  lv_obj_set_grid_cell(sl_damping_input, LV_GRID_ALIGN_END, 1, 1, LV_GRID_ALIGN_CENTER, 2, 1);
+
+  lv_obj_t *lbl_damping_output = lv_label_create(tab_setup_daempfung);
+  lv_label_set_text(lbl_damping_output, "Kanal-Output:");
+  lv_obj_set_grid_cell(lbl_damping_output, LV_GRID_ALIGN_START, 0, 1, LV_GRID_ALIGN_CENTER, 3, 1);
+  sl_damping_output = lv_slider_create(tab_setup_daempfung);
+  lv_slider_set_range(sl_damping_output, 1000, 2000);
+  lv_slider_set_value(sl_damping_output, 1500, LV_ANIM_OFF);
+  lv_obj_set_width(sl_damping_output, 180);
+  lv_obj_set_clickable(sl_damping_output, false);
+  lv_obj_set_grid_cell(sl_damping_output, LV_GRID_ALIGN_END, 1, 1, LV_GRID_ALIGN_CENTER, 3, 1);
+
   #undef CREATE_DETAIL_SPINBOX
 
   // --- TAB 5: Kurven ---
+  tab_setup_curves_control = tab_setup_kurven;
   lv_obj_set_grid_dsc_array(tab_setup_kurven, col_dsc, row_dsc);
 
   lv_obj_t *lbl_curv = lv_label_create(tab_setup_kurven);
@@ -825,6 +1289,25 @@ void open_channel_config_page(int channel_idx) {
   lv_label_set_text_fmt(lbl_curve_gain_val, "%d%%", (int)chan.curveGain);
   lv_obj_add_event_cb(sl_curve_gain, curve_gain_slider_cb, LV_EVENT_VALUE_CHANGED, NULL);
 
+  lv_obj_t *lbl_curve_input = lv_label_create(tab_setup_kurven);
+  lv_label_set_text(lbl_curve_input, "Hardware-Input:");
+  lv_obj_set_grid_cell(lbl_curve_input, LV_GRID_ALIGN_START, 0, 1, LV_GRID_ALIGN_CENTER, 2, 1);
+  sl_curve_input = lv_slider_create(tab_setup_kurven);
+  lv_slider_set_range(sl_curve_input, 1000, 2000);
+  lv_slider_set_value(sl_curve_input, 1500, LV_ANIM_OFF);
+  lv_obj_set_width(sl_curve_input, 180);
+  lv_obj_set_clickable(sl_curve_input, false);
+  lv_obj_set_grid_cell(sl_curve_input, LV_GRID_ALIGN_END, 1, 1, LV_GRID_ALIGN_CENTER, 2, 1);
+
+  lv_obj_t *lbl_curve_output = lv_label_create(tab_setup_kurven);
+  lv_label_set_text(lbl_curve_output, "Kanal-Output:");
+  lv_obj_set_grid_cell(lbl_curve_output, LV_GRID_ALIGN_START, 0, 1, LV_GRID_ALIGN_CENTER, 3, 1);
+  sl_curve_output = lv_slider_create(tab_setup_kurven);
+  lv_slider_set_range(sl_curve_output, 1000, 2000);
+  lv_slider_set_value(sl_curve_output, 1500, LV_ANIM_OFF);
+  lv_obj_set_width(sl_curve_output, 180);
+  lv_obj_set_clickable(sl_curve_output, false);
+  lv_obj_set_grid_cell(sl_curve_output, LV_GRID_ALIGN_END, 1, 1, LV_GRID_ALIGN_CENTER, 3, 1);
 
   // --- TAB 6: Failsafe (KORRIGIERTE KOORDINATEN) ---
   lv_obj_set_grid_dsc_array(tab_setup_failsafe, col_dsc, row_dsc);
@@ -851,7 +1334,8 @@ void open_channel_config_page(int channel_idx) {
   ta_failsafe_val = lv_textarea_create(tab_setup_failsafe);
   lv_textarea_set_one_line(ta_failsafe_val, true);
   char fs_buf[8];
-  snprintf(fs_buf, sizeof(fs_buf), "%d", chan.failsafeValue);
+  int16_t failsafe_value = chan.failsafeValue != 0 ? chan.failsafeValue : 1500;
+  snprintf(fs_buf, sizeof(fs_buf), "%d", failsafe_value);
   lv_textarea_set_text(ta_failsafe_val, fs_buf);
   lv_obj_set_size(ta_failsafe_val, 140, 30);
   lv_obj_set_style_pad_top(ta_failsafe_val, 5, 0);
@@ -861,6 +1345,7 @@ void open_channel_config_page(int channel_idx) {
   lv_obj_set_style_min_height(ta_failsafe_val, 0, 0);
   lv_obj_add_event_cb(ta_failsafe_val, ta_event_cb, LV_EVENT_ALL, NULL);
   lv_obj_set_grid_cell(ta_failsafe_val, LV_GRID_ALIGN_END, 1, 1, LV_GRID_ALIGN_CENTER, 1, 1);
+  lv_obj_add_event_cb(dd_failsafe_type, failsafe_type_changed_cb, LV_EVENT_VALUE_CHANGED, NULL);
 
 
   // --- UNTEN: Fixierte Aktionsleiste ---
@@ -899,6 +1384,9 @@ void open_channel_config_page(int channel_idx) {
   lv_obj_center(del_lbl);
 
   is_config_page_open = true;
+  preview_state_initialized = false;
+  refresh_channel_control_states();
+  update_channel_config_ui();
 
   if (SerialInterface::isModuleEnabled(SerialInterface::Module::Channels)) {
   SerialInterface::printDebug(SerialInterface::Module::Channels, "[DEBUG] Vollstaendige Kanal-Konfigurationsseite fuer CH %d geoeffnet.\n", channel_idx + 1);

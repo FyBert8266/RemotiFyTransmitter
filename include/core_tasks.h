@@ -29,6 +29,20 @@ void init_core_tasks(void);
  * @return Frequenz in Hz.
  */
 float get_core0_task_hz(void);
+
+/**
+ * @brief Liefert den eingerasteten Zustand eines digitalen Toggle-Kanals.
+ * @param channel_idx 0-basierter Index des Kanals.
+ * @return true, wenn der Kanal eingerastet aktiv ist.
+ */
+bool get_digital_toggle_state(int channel_idx);
+
+/**
+ * @brief Liefert den aktuell ausgegebenen Zustand eines digitalen Hardware-Kanals.
+ * @param channel_idx 0-basierter Index des Kanals.
+ * @return true, wenn aktuell HIGH ausgegeben wird.
+ */
+bool get_digital_channel_output_state(int channel_idx);
 #pragma endregion
 
 #endif // CORE_TASKS_H

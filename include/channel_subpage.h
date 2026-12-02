@@ -14,6 +14,7 @@
 
 // Hauptfunktion zum Oeffnen der Detailseite eines Kanals
 void open_channel_config_page(int channel_idx);
+void update_channel_config_ui(void);
 
 // Globale Steuerungsvariablen (extern deklariert)
 extern int active_channel_idx;

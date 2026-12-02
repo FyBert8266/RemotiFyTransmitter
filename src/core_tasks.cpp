@@ -24,6 +24,23 @@ static volatile float core0_hz = 0.0f;
 static ModelConfig localConfigCopy;
 static ModelConfig fingerprintConfig;
 static int64_t rotary_encoder_steps[2] = { 0, 0 };
+static float stick_target_pwm[MAX_CHANNELS];
+static unsigned long stick_last_update_ms[MAX_CHANNELS] = { 0 };
+static uint8_t tracked_hardware_input[MAX_CHANNELS] = { 0 };
+static uint8_t tracked_channel_type[MAX_CHANNELS] = { 0 };
+static uint8_t tracked_behaviour[MAX_CHANNELS] = { 0 };
+static bool digital_button_down[MAX_CHANNELS] = { false };
+static bool digital_button_candidate[MAX_CHANNELS] = { false };
+static unsigned long digital_button_candidate_since_ms[MAX_CHANNELS] = { 0 };
+static unsigned long digital_button_pressed_since_ms[MAX_CHANNELS] = { 0 };
+static bool digital_button_latched_on_press[MAX_CHANNELS] = { false };
+static bool digital_long_press_handled[MAX_CHANNELS] = { false };
+static bool digital_toggle_state[MAX_CHANNELS] = { false };
+static bool digital_channel_output_state[MAX_CHANNELS] = { false };
+static bool channel_control_state_initialized[MAX_CHANNELS] = { false };
+static portMUX_TYPE digitalToggleMux = portMUX_INITIALIZER_UNLOCKED;
+static const unsigned long DIGITAL_TOGGLE_DEBOUNCE_MS = 30;
+static const unsigned long LONG_PRESS_TOGGLE_THRESHOLD_MS = 2000;
 
 // Externer Bezug auf den virtuellen Rohwert-Puffer aus dem Dashboard
 extern uint16_t virtual_channel_raw[MAX_CHANNELS];
@@ -67,6 +84,26 @@ static uint8_t count_configured_states(const char *states, size_t capacity) {
   return count;
 }
 
+bool get_digital_toggle_state(int channel_idx) {
+  if (channel_idx < 0 || channel_idx >= MAX_CHANNELS) return false;
+
+  bool state;
+  portENTER_CRITICAL(&digitalToggleMux);
+  state = digital_toggle_state[channel_idx];
+  portEXIT_CRITICAL(&digitalToggleMux);
+  return state;
+}
+
+bool get_digital_channel_output_state(int channel_idx) {
+  if (channel_idx < 0 || channel_idx >= MAX_CHANNELS) return false;
+
+  bool state;
+  portENTER_CRITICAL(&digitalToggleMux);
+  state = digital_channel_output_state[channel_idx];
+  portEXIT_CRITICAL(&digitalToggleMux);
+  return state;
+}
+
 static uint16_t get_rotary_channel_pwm(const ChannelConfig &channel,
                                       int64_t encoder_steps) {
   if (channel.type == TYPE_MULTI_STATE) {
@@ -81,7 +118,8 @@ static uint16_t get_rotary_channel_pwm(const ChannelConfig &channel,
         1000 + (state_index * 1000) / (state_count - 1));
   }
 
-  int64_t pwm = 1500 + (encoder_steps * 20);
+  uint8_t increment = channel.increment > 0 ? channel.increment : 20;
+  int64_t pwm = 1500 + (encoder_steps * increment);
   if (pwm < 1000) pwm = 1000;
   if (pwm > 2000) pwm = 2000;
   return static_cast<uint16_t>(pwm);
@@ -149,20 +187,136 @@ static void core0_realtime_task(void *pvParameters) {
       liveData.configFingerprint = cachedConfigFingerprint;
 
       for (int i = 0; i < localConfigCopy.channelCount && i < MAX_CHANNELS; i++) {
-        uint8_t hw_id = localConfigCopy.channels[i].hardwareInputChannel;
+        const ChannelConfig &channel = localConfigCopy.channels[i];
+        uint8_t hw_id = channel.hardwareInputChannel;
         uint16_t raw_pwm = 1500;
         int8_t rotary_index = get_rotary_encoder_index(hw_id);
+        bool control_state_changed =
+            !channel_control_state_initialized[i] ||
+            tracked_hardware_input[i] != hw_id ||
+            tracked_channel_type[i] != channel.type ||
+            tracked_behaviour[i] != channel.behaviour;
+
+        if (control_state_changed) {
+          tracked_hardware_input[i] = hw_id;
+          tracked_channel_type[i] = channel.type;
+          tracked_behaviour[i] = channel.behaviour;
+          channel_control_state_initialized[i] = true;
+          portENTER_CRITICAL(&digitalToggleMux);
+          digital_toggle_state[i] = false;
+          digital_channel_output_state[i] = false;
+          portEXIT_CRITICAL(&digitalToggleMux);
+          digital_button_down[i] = read_hardware_raw(hw_id) != 0;
+          digital_button_candidate[i] = digital_button_down[i];
+          digital_button_candidate_since_ms[i] = now;
+          digital_button_pressed_since_ms[i] = now;
+          digital_button_latched_on_press[i] = false;
+          digital_long_press_handled[i] = false;
+          stick_target_pwm[i] = 1500.0f;
+          stick_last_update_ms[i] = now;
+        }
 
         if (get_analog_axis_index(hw_id) >= 0) {
           int16_t raw_val = read_hardware_raw(hw_id);
-          uint8_t db = localConfigCopy.channels[i].deadband;
-          raw_pwm = read_hardware_calibrated_pwm(hw_id, raw_val, db);
+          if (channel.behaviour == BEHAVIOUR_STICK) {
+            int16_t input_percent = read_hardware_calibrated_percent(
+                hw_id, raw_val, channel.deadband);
+            unsigned long elapsed_ms = now - stick_last_update_ms[i];
+            if (elapsed_ms > 60) elapsed_ms = 60;
+            stick_last_update_ms[i] = now;
+
+            uint8_t increment = channel.increment > 0 ? channel.increment : 20;
+            float delta = ((float)input_percent * (float)increment *
+                           (float)elapsed_ms) / 1500.0f;
+            float next_target = stick_target_pwm[i] + delta;
+            if (next_target < 1000.0f) next_target = 1000.0f;
+            if (next_target > 2000.0f) next_target = 2000.0f;
+            stick_target_pwm[i] = next_target;
+            raw_pwm = (uint16_t)roundf(next_target);
+          } else {
+            raw_pwm = read_hardware_calibrated_pwm(
+                hw_id, raw_val, channel.deadband);
+          }
         } else if (rotary_index >= 0) {
           raw_pwm = get_rotary_channel_pwm(
-              localConfigCopy.channels[i],
+              channel,
               rotary_encoder_steps[static_cast<uint8_t>(rotary_index)]);
         } else if (hw_id > 0 && hw_id < NUM_HARDWARE_INPUTS) {
-          raw_pwm = read_hardware_raw(hw_id) != 0 ? 2000 : 1000;
+          bool button_down = read_hardware_raw(hw_id) != 0;
+          if (button_down != digital_button_candidate[i]) {
+            digital_button_candidate[i] = button_down;
+            digital_button_candidate_since_ms[i] = now;
+          }
+
+          if (digital_button_candidate[i] != digital_button_down[i] &&
+              now - digital_button_candidate_since_ms[i] >=
+                  DIGITAL_TOGGLE_DEBOUNCE_MS) {
+            digital_button_down[i] = digital_button_candidate[i];
+            if (digital_button_down[i]) {
+              digital_button_pressed_since_ms[i] =
+                  digital_button_candidate_since_ms[i];
+              digital_long_press_handled[i] = false;
+              portENTER_CRITICAL(&digitalToggleMux);
+              digital_button_latched_on_press[i] = digital_toggle_state[i];
+              if (channel.behaviour == BEHAVIOUR_TOGGLE) {
+                digital_toggle_state[i] = !digital_toggle_state[i];
+              }
+              portEXIT_CRITICAL(&digitalToggleMux);
+            } else if (channel.behaviour == BEHAVIOUR_LONG_PRESS_TOGGLE) {
+              unsigned long press_duration =
+                  digital_button_candidate_since_ms[i] -
+                  digital_button_pressed_since_ms[i];
+              if (press_duration > LONG_PRESS_TOGGLE_THRESHOLD_MS) {
+                if (!digital_long_press_handled[i]) {
+                  portENTER_CRITICAL(&digitalToggleMux);
+                  digital_toggle_state[i] =
+                      !digital_button_latched_on_press[i];
+                  portEXIT_CRITICAL(&digitalToggleMux);
+                  digital_long_press_handled[i] = true;
+                }
+              } else if (digital_button_latched_on_press[i]) {
+                portENTER_CRITICAL(&digitalToggleMux);
+                digital_toggle_state[i] = false;
+                portEXIT_CRITICAL(&digitalToggleMux);
+              }
+            }
+          }
+
+          if (channel.behaviour == BEHAVIOUR_TOGGLE) {
+            bool toggle_state;
+            portENTER_CRITICAL(&digitalToggleMux);
+            toggle_state = digital_toggle_state[i];
+            portEXIT_CRITICAL(&digitalToggleMux);
+            raw_pwm = toggle_state ? 2000 : 1000;
+          } else if (channel.behaviour == BEHAVIOUR_LONG_PRESS_TOGGLE) {
+            if (button_down && digital_button_down[i] &&
+                !digital_long_press_handled[i] &&
+                now - digital_button_pressed_since_ms[i] >
+                    LONG_PRESS_TOGGLE_THRESHOLD_MS) {
+              portENTER_CRITICAL(&digitalToggleMux);
+              digital_toggle_state[i] =
+                  !digital_button_latched_on_press[i];
+              portEXIT_CRITICAL(&digitalToggleMux);
+              digital_long_press_handled[i] = true;
+            }
+
+            bool toggle_state;
+            portENTER_CRITICAL(&digitalToggleMux);
+            toggle_state = digital_toggle_state[i];
+            digital_channel_output_state[i] =
+                (digital_button_down[i] &&
+                 !digital_long_press_handled[i] &&
+                 !digital_button_latched_on_press[i]) || toggle_state;
+            portEXIT_CRITICAL(&digitalToggleMux);
+            raw_pwm = digital_channel_output_state[i] ? 2000 : 1000;
+          } else {
+            raw_pwm = button_down ? 2000 : 1000;
+          }
+          if (channel.behaviour != BEHAVIOUR_LONG_PRESS_TOGGLE) {
+            portENTER_CRITICAL(&digitalToggleMux);
+            digital_channel_output_state[i] = raw_pwm > 1500;
+            portEXIT_CRITICAL(&digitalToggleMux);
+          }
         } else {
           // hw_id == 0: Virtueller Geber (UI-Schalter / Dashboard Lichter)
           raw_pwm = virtual_channel_raw[i];

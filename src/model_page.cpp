@@ -720,6 +720,8 @@ static void add_channel_async_cb(void *arg) {
   snprintf(currentConfig.channels[new_idx].name, MAX_NAME_LEN, "CH %d", new_idx + 1);
   currentConfig.channels[new_idx].type = TYPE_ANALOG;
   currentConfig.channels[new_idx].behaviour = BEHAVIOUR_RESTORE_ZERO;
+  currentConfig.channels[new_idx].increment = 20;
+  currentConfig.channels[new_idx].failsafeValue = 1500;
 
   int conn_idx = get_connected_paired_model_index();
   if (conn_idx >= 0) {
