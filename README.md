@@ -67,7 +67,13 @@ Der Standardwert `0x49` kollidiert mit dem zweiten ADS1115; die beiden Encoder m
 
 > **Achtung:** Beim ADS1115 wird A0 zum Ändern der Adresse geschlossen; beim ANO-Adapter wird der jeweilige Adressjumper geöffnet. Die gleiche Bezeichnung bedeutet hier also einen unterschiedlichen Eingriff.
 
-Die Hardware-Eingangsliste enthält Richtungstasten, mittige Taster und Drehgeber beider ANO-Encoder. Ein Drehgeber verändert einen Analog-Kanal um 20 µs je Rastung (begrenzt auf 1000–2000 µs); bei Multi-State-Kanälen schaltet er zyklisch durch die kommagetrennten Zustände. Die bisherigen Eingangs-IDs 5–8 sind den Richtungstasten des ersten Encoders zugeordnet. Die vorhandenen Joystick-IDs bleiben unverändert.
+Die Hardware-Eingangsliste ist in dieser Reihenfolge gruppiert: Joystick-Achsen **L1, R1, L2, R2**, die vier Joystick-Taster, **ANO L** (`0x4A`), **ANO R** (`0x4B`) und vier zusätzliche MCP-Taster. Bestehende Hardware-IDs bleiben trotz der geänderten Listenreihenfolge stabil, sodass gespeicherte Modellzuordnungen erhalten bleiben.
+
+Der MCP23017 ist auf Adresse `0x20` konfiguriert. Seine Pins **A0–A7** sind Eingänge mit Pull-up; die Taster müssen daher beim Drücken den jeweiligen Eingang mit GND verbinden. A0–A3 sind den Tastern L1 B, R1 B, L2 B und R2 B zugeordnet, A4–A7 den vier zusätzlichen Tastern.
+
+Die Pins **B0–B3** sind Ausgänge für die LEDs dieser vier zusätzlichen Taster: Taster 1/A4 → B0, 2/A5 → B1, 3/A6 → B2 und 4/A7 → B3. In der MCP-Bibliothek entsprechen B0–B3 den Pin-Nummern 8–11: `mcp_digital_write(8, HIGH)` setzt B0 auf HIGH, `mcp_digital_write(8, LOW)` auf LOW; entsprechend sind B1–B3 die Pins 9–11. Ob HIGH die LED einschaltet, hängt von deren Verdrahtung ab. LED-Vorwiderstand und zulässigen Pin-Strom beachten; für höhere Lasten einen geeigneten Treiber verwenden. Die LEDs werden nicht automatisch an den Tasterzustand gekoppelt.
+
+Ein ANO-Drehgeber verändert einen Analog-Kanal um 20 µs je Rastung (begrenzt auf 1000–2000 µs); bei Multi-State-Kanälen schaltet er zyklisch durch die kommagetrennten Zustände.
 
 ## Voraussetzungen
 

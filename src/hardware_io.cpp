@@ -12,6 +12,8 @@
 #include <Arduino.h>
 #include <Wire.h>
 #include "LittleFS.h"
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
 
 SystemCalibrationConfig sysCalibration;
 
@@ -25,26 +27,34 @@ struct __attribute__((packed)) LegacySystemCalibrationConfig {
 
 const HardwareInputDef AVAILABLE_HARDWARE_INPUTS[NUM_HARDWARE_INPUTS] = {
   { 0, "Kein Geber", 0x00, 0 },
-  { 1, "Joystick L X", 0x48, 0 },  
-  { 2, "Joystick L Y", 0x48, 1 },  
-  { 3, "Joystick R X", 0x49, 0 },
-  { 4, "Joystick R Y", 0x49, 1 },
-  { 5, "ANO 1 Auf", 0x4A, 2 },
-  { 6, "ANO 1 Links", 0x4A, 3 },
-  { 7, "ANO 1 Ab", 0x4A, 4 },
-  { 8, "ANO 1 Rechts", 0x4A, 5 },
-  { 9, "Joystick 3 X", 0x48, 2 },
-  { 10, "Joystick 3 Y", 0x48, 3 },
-  { 11, "Joystick 4 X", 0x49, 2 },
-  { 12, "Joystick 4 Y", 0x49, 3 },
-  { 13, "ANO 1 Mitte", 0x4A, 1 },
-  { 14, "ANO 1 Encoder", 0x4A, 0 },
-  { 15, "ANO 2 Auf", 0x4B, 2 },
-  { 16, "ANO 2 Links", 0x4B, 3 },
-  { 17, "ANO 2 Ab", 0x4B, 4 },
-  { 18, "ANO 2 Rechts", 0x4B, 5 },
-  { 19, "ANO 2 Mitte", 0x4B, 1 },
-  { 20, "ANO 2 Encoder", 0x4B, 0 }
+  { 1, "Joystick L1 X", 0x48, 0 },
+  { 2, "Joystick L1 Y", 0x48, 1 },
+  { 3, "Joystick R1 X", 0x49, 0 },
+  { 4, "Joystick R1 Y", 0x49, 1 },
+  { 9, "Joystick L2 X", 0x48, 2 },
+  { 10, "Joystick L2 Y", 0x48, 3 },
+  { 11, "Joystick R2 X", 0x49, 2 },
+  { 12, "Joystick R2 Y", 0x49, 3 },
+  { 21, "Joystick L1 B", MCP23017_I2C_ADDRESS, MCP_PIN_A0 },
+  { 22, "Joystick R1 B", MCP23017_I2C_ADDRESS, MCP_PIN_A1 },
+  { 23, "Joystick L2 B", MCP23017_I2C_ADDRESS, MCP_PIN_A2 },
+  { 24, "Joystick R2 B", MCP23017_I2C_ADDRESS, MCP_PIN_A3 },
+  { 5, "ANO L Auf", 0x4A, 2 },
+  { 6, "ANO L Links", 0x4A, 3 },
+  { 7, "ANO L Ab", 0x4A, 4 },
+  { 8, "ANO L Rechts", 0x4A, 5 },
+  { 13, "ANO L Mitte", 0x4A, 1 },
+  { HARDWARE_INPUT_ANO1_ENCODER, "ANO L Encoder", 0x4A, 0 },
+  { 15, "ANO R Auf", 0x4B, 2 },
+  { 16, "ANO R Links", 0x4B, 3 },
+  { 17, "ANO R Ab", 0x4B, 4 },
+  { 18, "ANO R Rechts", 0x4B, 5 },
+  { 19, "ANO R Mitte", 0x4B, 1 },
+  { HARDWARE_INPUT_ANO2_ENCODER, "ANO R Encoder", 0x4B, 0 },
+  { 25, "MCP Taster 1", MCP23017_I2C_ADDRESS, MCP_PIN_A4 },
+  { 26, "MCP Taster 2", MCP23017_I2C_ADDRESS, MCP_PIN_A5 },
+  { 27, "MCP Taster 3", MCP23017_I2C_ADDRESS, MCP_PIN_A6 },
+  { 28, "MCP Taster 4", MCP23017_I2C_ADDRESS, MCP_PIN_A7 }
 };
 
 Adafruit_ADS1115 ads1;
@@ -70,7 +80,30 @@ static int16_t cached_raw_axes[NUM_ANALOG_AXES] = {
 static uint8_t current_cache_channel = 0;
 static bool ads1_available = false;
 static bool ads2_available = false;
+static bool mcp_available = false;
+static bool maxlipo_available = false;
+static uint8_t cached_mcp_port_a = 0xFF;
 static const uint8_t CACHE_UPDATE_INTERVAL_MS = 2;
+static const uint8_t MCP_CACHE_UPDATE_INTERVAL_MS = 10;
+static SemaphoreHandle_t i2c_mutex = NULL;
+
+static bool lock_i2c_bus(void) {
+  return i2c_mutex != NULL &&
+         xSemaphoreTake(i2c_mutex, portMAX_DELAY) == pdTRUE;
+}
+
+static void unlock_i2c_bus(void) {
+  xSemaphoreGive(i2c_mutex);
+}
+
+static const HardwareInputDef* find_hardware_input(uint8_t hw_id) {
+  for (uint8_t i = 0; i < NUM_HARDWARE_INPUTS; i++) {
+    if (AVAILABLE_HARDWARE_INPUTS[i].id == hw_id) {
+      return &AVAILABLE_HARDWARE_INPUTS[i];
+    }
+  }
+  return NULL;
+}
 
 static int8_t get_ano_encoder_index(uint8_t hw_id) {
   if (hw_id == HARDWARE_INPUT_ANO1_ENCODER) return 0;
@@ -99,11 +132,22 @@ uint8_t get_analog_axis_hardware_id(uint8_t axis_index) {
  * @brief Initialisiert den I2C-Bus (400 kHz) und den ADS1115.
  */
 void init_hardware_io(void) {
+  i2c_mutex = xSemaphoreCreateMutex();
+  if (i2c_mutex == NULL) {
+    SerialInterface::printError("[HW][ERROR] I2C-Mutex konnte nicht erstellt werden.");
+    return;
+  }
+
   pinMode(I2C_SDA_PIN, INPUT_PULLUP);
   pinMode(I2C_SCL_PIN, INPUT_PULLUP);
   Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN, 400000);  // 400 kHz I2C-Takt (Fast Mode)
   Wire.setTimeOut(2);                           // 2 ms Timeout
-  
+
+  if (!lock_i2c_bus()) {
+    SerialInterface::printError("[HW][ERROR] I2C-Bus konnte nicht gesperrt werden.");
+    return;
+  }
+
   ads1_available = ads1.begin(0x48, &Wire);
   if (!ads1_available) {
     SerialInterface::printError("[HW][ERROR] ADS1115 (0x48) nicht gefunden!");
@@ -147,7 +191,8 @@ void init_hardware_io(void) {
                                 "Adafruit ANO-Encoder an 0x%02X erfolgreich gestartet.",
                                 ANO_ENCODER_ADDRESSES[i]);
   }
-  
+  unlock_i2c_bus();
+
   load_calibration();
 }
 
@@ -157,17 +202,21 @@ void init_hardware_io(void) {
 void update_hardware_cache(void) {
   static unsigned long last_cache_update = 0;
   static unsigned long last_encoder_update = 0;
+  static unsigned long last_mcp_update = 0;
 
   if (millis() - last_cache_update >= CACHE_UPDATE_INTERVAL_MS) {
     last_cache_update = millis();
     
     uint8_t hw_id = get_analog_axis_hardware_id(current_cache_channel);
-    const HardwareInputDef& input = AVAILABLE_HARDWARE_INPUTS[hw_id];
-    bool available = input.i2cAddress == 0x48 ? ads1_available : ads2_available;
-    if (available) {
-      Adafruit_ADS1115& ads = input.i2cAddress == 0x48 ? ads1 : ads2;
-      cached_raw_axes[current_cache_channel] =
-          ads.readADC_SingleEnded(input.channel);
+    const HardwareInputDef* input = find_hardware_input(hw_id);
+    if (input != NULL) {
+      bool available = input->i2cAddress == 0x48 ? ads1_available : ads2_available;
+      if (available && lock_i2c_bus()) {
+        Adafruit_ADS1115& ads = input->i2cAddress == 0x48 ? ads1 : ads2;
+        cached_raw_axes[current_cache_channel] =
+            ads.readADC_SingleEnded(input->channel);
+        unlock_i2c_bus();
+      }
     }
     
     current_cache_channel = (current_cache_channel + 1) % NUM_ANALOG_AXES;
@@ -176,7 +225,7 @@ void update_hardware_cache(void) {
   if (millis() - last_encoder_update >= ENCODER_POLL_INTERVAL_MS) {
     last_encoder_update = millis();
     for (uint8_t i = 0; i < ANO_ENCODER_COUNT; i++) {
-      if (!ano_encoder_available[i]) continue;
+      if (!ano_encoder_available[i] || !lock_i2c_bus()) continue;
 
       cached_ano_buttons[i] = static_cast<uint8_t>(
           ano_encoders[i].digitalReadBulk(ANO_BUTTON_MASK));
@@ -185,7 +234,16 @@ void update_hardware_cache(void) {
       if (accumulated_delta > INT32_MAX) accumulated_delta = INT32_MAX;
       if (accumulated_delta < INT32_MIN) accumulated_delta = INT32_MIN;
       pending_ano_encoder_delta[i] = static_cast<int32_t>(accumulated_delta);
+      unlock_i2c_bus();
     }
+  }
+
+  if (mcp_available &&
+      millis() - last_mcp_update >= MCP_CACHE_UPDATE_INTERVAL_MS &&
+      lock_i2c_bus()) {
+    last_mcp_update = millis();
+    cached_mcp_port_a = mcp.readGPIOA();
+    unlock_i2c_bus();
   }
 }
 
@@ -202,16 +260,25 @@ int16_t read_hardware_raw(uint8_t hw_id) {
     return cached_raw_axes[(uint8_t)axis_index];
   }
 
-  const HardwareInputDef& input = AVAILABLE_HARDWARE_INPUTS[hw_id];
-  int8_t encoder_index = get_ano_encoder_index(hw_id);
-  if (encoder_index >= 0 || input.channel == 0) {
+  const HardwareInputDef* input = find_hardware_input(hw_id);
+  if (input == NULL) {
     return 0;
   }
 
+  int8_t encoder_index = get_ano_encoder_index(hw_id);
+  if (encoder_index >= 0) {
+    return 0;
+  }
+
+  if (input->i2cAddress == MCP23017_I2C_ADDRESS &&
+      input->channel <= MCP_PIN_A7 && mcp_available) {
+    return (cached_mcp_port_a & (1U << input->channel)) == 0 ? 1 : 0;
+  }
+
   for (uint8_t i = 0; i < ANO_ENCODER_COUNT; i++) {
-    if (input.i2cAddress == ANO_ENCODER_ADDRESSES[i] &&
+    if (input->i2cAddress == ANO_ENCODER_ADDRESSES[i] &&
         ano_encoder_available[i]) {
-      return (cached_ano_buttons[i] & (1U << input.channel)) == 0 ? 1 : 0;
+      return (cached_ano_buttons[i] & (1U << input->channel)) == 0 ? 1 : 0;
     }
   }
 
@@ -237,7 +304,24 @@ const char* get_hardware_label(uint8_t hw_id) {
   if (hw_id == 0 || hw_id >= NUM_HARDWARE_INPUTS) {
     return "Kein Geber";
   }
-  return AVAILABLE_HARDWARE_INPUTS[hw_id].label;
+  const HardwareInputDef* input = find_hardware_input(hw_id);
+  return input != NULL ? input->label : "Kein Geber";
+}
+
+uint8_t get_hardware_input_id_for_option(uint8_t option_index) {
+  if (option_index >= NUM_HARDWARE_INPUTS) {
+    return 0;
+  }
+  return AVAILABLE_HARDWARE_INPUTS[option_index].id;
+}
+
+uint8_t get_hardware_input_option_for_id(uint8_t hw_id) {
+  for (uint8_t i = 0; i < NUM_HARDWARE_INPUTS; i++) {
+    if (AVAILABLE_HARDWARE_INPUTS[i].id == hw_id) {
+      return i;
+    }
+  }
+  return 0;
 }
 
 // --- KALIBRIERUNGS- UND SYSTEM-METHODEN ---
@@ -357,8 +441,33 @@ static unsigned long boot_time_ms = 0;
 
 void init_hardware_extensions(void) {
   boot_time_ms = millis();
-  mcp.begin_I2C(0x20, &Wire);
-  maxlipo.begin(&Wire);
+  if (!lock_i2c_bus()) {
+    SerialInterface::printError("[HW][ERROR] I2C-Bus fuer Erweiterungen nicht verfuegbar.");
+    return;
+  }
+
+  mcp_available = mcp.begin_I2C(MCP23017_I2C_ADDRESS, &Wire);
+  if (mcp_available) {
+    for (uint8_t pin = MCP_PIN_A0; pin <= MCP_PIN_A7; pin++) {
+      mcp.pinMode(pin, INPUT_PULLUP);
+    }
+    for (uint8_t pin = MCP_PIN_B0; pin <= MCP_PIN_B3; pin++) {
+      mcp.digitalWrite(pin, LOW);
+      mcp.pinMode(pin, OUTPUT);
+    }
+  }
+  maxlipo_available = maxlipo.begin(&Wire);
+  unlock_i2c_bus();
+
+  if (!mcp_available) {
+    SerialInterface::printError("[HW][ERROR] MCP23017 (0x20) nicht gefunden!");
+  } else {
+    SerialInterface::printDebug(SerialInterface::Module::Hardware,
+                                "MCP23017 (0x20) gestartet: Port A0-A7 Eingaben, B0-B3 Ausgaenge.");
+  }
+  if (!maxlipo_available) {
+    SerialInterface::printError("[HW][ERROR] MAX17048 nicht gefunden!");
+  }
 }
 
 static const uint8_t BACKLIGHT_LEDC_CHANNEL = 4;
@@ -376,13 +485,48 @@ void set_display_brightness(uint8_t percent) {
   ledcWrite(BACKLIGHT_LEDC_CHANNEL, (255 * percent) / 100);
 }
 
-void mcp_pin_mode(uint8_t pin, uint8_t mode) { mcp.pinMode(pin, mode); }
-void mcp_digital_write(uint8_t pin, uint8_t val) { mcp.digitalWrite(pin, val); }
-bool mcp_digital_read(uint8_t pin) { return mcp.digitalRead(pin); }
+void mcp_pin_mode(uint8_t pin, uint8_t mode) {
+  if (mcp_available && pin < 16 && lock_i2c_bus()) {
+    mcp.pinMode(pin, mode);
+    unlock_i2c_bus();
+  }
+}
+void mcp_digital_write(uint8_t pin, uint8_t val) {
+  if (mcp_available && pin < 16 && lock_i2c_bus()) {
+    mcp.digitalWrite(pin, val);
+    unlock_i2c_bus();
+  }
+}
+bool mcp_digital_read(uint8_t pin) {
+  if (!mcp_available || pin >= 16 || !lock_i2c_bus()) return false;
+  bool value = mcp.digitalRead(pin) == HIGH;
+  unlock_i2c_bus();
+  return value;
+}
 
-float get_battery_voltage(void) { float v = maxlipo.cellVoltage(); return isnan(v) ? 0.0f : v; }
-float get_battery_percentage(void) { float p = maxlipo.cellPercent(); return isnan(p) ? 0.0f : p; }
+float get_battery_voltage(void) {
+  if (!maxlipo_available || !lock_i2c_bus()) return 0.0f;
+  float voltage = maxlipo.cellVoltage();
+  unlock_i2c_bus();
+  return isnan(voltage) ? 0.0f : voltage;
+}
+
+float get_battery_percentage(void) {
+  if (!maxlipo_available || !lock_i2c_bus()) return 0.0f;
+  float percentage = maxlipo.cellPercent();
+  unlock_i2c_bus();
+  return isnan(percentage) ? 0.0f : percentage;
+}
+
 uint32_t get_uptime_seconds(void) { return (millis() - boot_time_ms) / 1000; }
-bool is_battery_charging(void) { float rate = maxlipo.chargeRate(); return isnan(rate) ? false : (rate > 0.0f); }
+
+float get_battery_charge_rate(void) {
+  if (!maxlipo_available || !lock_i2c_bus()) return 0.0f;
+  float rate = maxlipo.chargeRate();
+  unlock_i2c_bus();
+  return isnan(rate) ? 0.0f : rate;
+}
+
+bool is_battery_charging(void) { return get_battery_charge_rate() > 0.0f; }
 uint32_t get_estimated_charging_seconds(void) { return 3600; }
 uint32_t get_estimated_remaining_seconds(void) { return 7200; }

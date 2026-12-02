@@ -268,7 +268,8 @@ void loop() {
     update_model_page_ui();
 
     if (is_config_page_open && lv_obj_is_valid(dd_hardware_input) && lv_obj_is_valid(lbl_hw_status_val)) {
-      uint8_t selected_hw_id = lv_dropdown_get_selected(dd_hardware_input);
+      uint8_t selected_hw_id = get_hardware_input_id_for_option(
+          lv_dropdown_get_selected(dd_hardware_input));
       if (selected_hw_id == 0) {
         lv_label_set_text(lbl_hw_status_val, "Deaktiviert");
       } else if (get_analog_axis_index(selected_hw_id) >= 0) {

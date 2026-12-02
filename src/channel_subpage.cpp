@@ -486,7 +486,10 @@ static void back_and_save_cb(lv_event_t *e) {
     // Kopfdaten & Multi-State Zustaende uebernehmen
     if (ta_chan_name && lv_obj_is_valid(ta_chan_name)) snprintf(chan.name, MAX_NAME_LEN, "%s", lv_textarea_get_text(ta_chan_name));
     if (dd_chan_type && lv_obj_is_valid(dd_chan_type)) chan.type = lv_dropdown_get_selected(dd_chan_type);
-    if (dd_hardware_input && lv_obj_is_valid(dd_hardware_input)) chan.hardwareInputChannel = lv_dropdown_get_selected(dd_hardware_input);
+    if (dd_hardware_input && lv_obj_is_valid(dd_hardware_input)) {
+      chan.hardwareInputChannel = get_hardware_input_id_for_option(
+          lv_dropdown_get_selected(dd_hardware_input));
+    }
     if (ta_states && lv_obj_is_valid(ta_states)) snprintf(chan.states, sizeof(chan.states), "%s", lv_textarea_get_text(ta_states));
     
     // Verhalten uebernehmen
@@ -675,8 +678,8 @@ void open_channel_config_page(int channel_idx) {
     lv_dropdown_set_options(dd_hardware_input, "Keine Eingaenge");
   }
 
-  uint8_t selected_input = chan.hardwareInputChannel;
-  if (selected_input >= NUM_HARDWARE_INPUTS) selected_input = 0;
+  uint8_t selected_input = get_hardware_input_option_for_id(
+      chan.hardwareInputChannel);
   lv_dropdown_set_selected(dd_hardware_input, selected_input);
   lv_obj_set_size(dd_hardware_input, 140, 30);
   lv_obj_set_grid_cell(dd_hardware_input, LV_GRID_ALIGN_END, 1, 1, LV_GRID_ALIGN_CENTER, 2, 1);

@@ -32,11 +32,24 @@ struct HardwareInputDef {
 };
 
 #define NUM_ANALOG_AXES 8
-#define NUM_HARDWARE_INPUTS 21
+#define NUM_HARDWARE_INPUTS 29
 
 enum : uint8_t {
   HARDWARE_INPUT_ANO1_ENCODER = 14,
-  HARDWARE_INPUT_ANO2_ENCODER = 20
+  HARDWARE_INPUT_ANO2_ENCODER = 20,
+  MCP23017_I2C_ADDRESS = 0x20,
+  MCP_PIN_A0 = 0,
+  MCP_PIN_A1 = 1,
+  MCP_PIN_A2 = 2,
+  MCP_PIN_A3 = 3,
+  MCP_PIN_A4 = 4,
+  MCP_PIN_A5 = 5,
+  MCP_PIN_A6 = 6,
+  MCP_PIN_A7 = 7,
+  MCP_PIN_B0 = 8,
+  MCP_PIN_B1 = 9,
+  MCP_PIN_B2 = 10,
+  MCP_PIN_B3 = 11
 };
 
 // Externe Deklarationen
@@ -53,6 +66,8 @@ void update_hardware_cache(void); // NEU: Asynchroner Cache-Update
 int16_t read_hardware_raw(uint8_t hw_id);
 int8_t get_rotary_encoder_index(uint8_t hw_id);
 int32_t consume_hardware_encoder_delta(uint8_t hw_id);
+uint8_t get_hardware_input_id_for_option(uint8_t option_index);
+uint8_t get_hardware_input_option_for_id(uint8_t hw_id);
 const char* get_hardware_label(uint8_t hw_id);
 int8_t get_analog_axis_index(uint8_t hw_id);
 uint8_t get_analog_axis_hardware_id(uint8_t axis_index);
@@ -73,6 +88,8 @@ bool mcp_digital_read(uint8_t pin);
 // MAX17048 Batterie-Metriken
 float get_battery_voltage(void);
 float get_battery_percentage(void);
+// Reads the MAX17048 charge rate through the shared, serialized I2C bus.
+float get_battery_charge_rate(void);
 uint32_t get_uptime_seconds(void);
 uint32_t get_estimated_remaining_seconds(void);
 bool is_battery_charging(void);

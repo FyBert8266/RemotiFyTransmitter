@@ -118,9 +118,13 @@ void build_calib_subtab(lv_obj_t *parent_side_tabview) {
 
   dd_cal_axis = lv_dropdown_create(tab_cal_analog);
   lv_obj_set_grid_cell(dd_cal_axis, LV_GRID_ALIGN_START, 0, 1, LV_GRID_ALIGN_CENTER, 0, 1);
-  lv_dropdown_set_options(dd_cal_axis,
-                          "Joystick L X\nJoystick L Y\nJoystick R X\nJoystick R Y\n"
-                          "Joystick 3 X\nJoystick 3 Y\nJoystick 4 X\nJoystick 4 Y");
+  String calibration_options;
+  for (uint8_t axis = 0; axis < NUM_ANALOG_AXES; axis++) {
+    if (axis > 0) calibration_options += "\n";
+    calibration_options += get_hardware_label(
+        get_analog_axis_hardware_id(axis));
+  }
+  lv_dropdown_set_options(dd_cal_axis, calibration_options.c_str());
   lv_dropdown_set_selected(dd_cal_axis, active_cal_axis_idx);
   lv_obj_set_size(dd_cal_axis, 170, 30);
   lv_obj_add_event_cb(dd_cal_axis, cal_axis_select_cb, LV_EVENT_VALUE_CHANGED, NULL);

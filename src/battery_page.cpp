@@ -161,9 +161,8 @@ void update_battery_ui(void) {
   float sender_percentage = get_battery_percentage();
   uint32_t sender_uptime = get_uptime_seconds();
   
-  bool charging = is_battery_charging();
-  float charge_rate = maxlipo.chargeRate();
-  if (isnan(charge_rate)) charge_rate = 0.0f;
+  float charge_rate = get_battery_charge_rate();
+  bool charging = charge_rate > 0.0f;
 
   uint32_t sender_time_sec = charging ? get_estimated_charging_seconds() : get_estimated_remaining_seconds();
   uint32_t sender_time_mins = sender_time_sec / 60;
