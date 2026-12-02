@@ -35,11 +35,39 @@ Die Firmware erwartet derzeit folgende I²C-Konfiguration:
 | I²C-SDA / I²C-SCL | GPIO 32 / GPIO 25 |
 | I²C-Takt | 400 kHz |
 | Zwei ADS1115 für acht analoge Achsen | Adressen `0x48` und `0x49` |
+| Zwei Adafruit ANO Rotary Encoder I2C | Adressen `0x4A` und `0x4B` |
 | MCP23017-I/O-Erweiterung | Adresse `0x20` |
 | MAX17048-Akku-Monitor | I²C |
 | Display-Hintergrundbeleuchtung | GPIO 27, PWM |
 
-Die im Firmware-Menü benannten analogen Eingänge sind Joystick L X/Y und Joystick R X/Y. Weitere Einträge sind Schalter A, Schalter B, Taster C und Encoder D. Welche davon tatsächlich angeschlossen und unterstützt sind, hängt von der bestückten Hardware und der Verdrahtung ab. I²C-Adressen, Pins und Touch-Kalibrierung müssen bei abweichender Hardware in der Firmware angepasst werden.
+### I²C-Adressen einstellen
+
+Vor dem Ändern der Adress-Jumper den Sender ausschalten und die betroffenen Module vom I²C-Bus trennen. Die Firmware erwartet zwei ADS1115 mit `0x48` und `0x49` sowie zwei ANO-Encoder mit `0x4A` und `0x4B`.
+
+#### ADS1115
+
+Bei den Adafruit-ADS1115-Breakouts befindet sich auf der Rückseite ein Lötjumper **A0** unter der Beschriftung **I2C Addr**:
+
+1. Der erste ADS1115 bleibt im Auslieferungszustand: A0 offen ergibt Adresse `0x48`.
+2. Beim zweiten ADS1115 A0 mit einer kleinen Lötbrücke schließen. Damit wird die Adresse `0x49`.
+3. Darauf achten, nur die beiden A0-Pads zu verbinden und keine benachbarten Pads kurzzuschließen.
+
+Bei Modulen ohne diesen Lötjumper den Pin **ADDR** verwenden: Für `0x48` mit GND, für `0x49` mit VDD verbinden. VDD meint dabei die Logikversorgung des jeweiligen Moduls. ADDR nicht unbeschaltet lassen. Details und Abbildungen stehen in der [Adafruit-ADS1115-Anleitung](https://learn.adafruit.com/adafruit-4-channel-adc-breakouts/pinouts).
+
+#### Adafruit ANO Rotary Encoder I2C
+
+Auf der Rückseite jedes ANO-I²C-Adapters befinden sich die vier Adressjumper **A0–A3**. Im Gegensatz zum ADS1115 wird die Adresse erhöht, indem ein Jumper **geöffnet** wird:
+
+1. Für Encoder 1 nur A0 öffnen: `0x49 + 1 = 0x4A`.
+2. Für Encoder 2 nur A1 öffnen: `0x49 + 2 = 0x4B`.
+3. A2 und A3 bei beiden Encodern unverändert lassen. Zum Öffnen die Verbindung des jeweiligen Jumpers vorsichtig mit einem feinen Messer trennen; die zwei Pads müssen danach elektrisch getrennt sein.
+4. Vor dem Wiederanschließen kontrollieren, dass keine weiteren Jumper oder Leiterbahnen beschädigt wurden.
+
+Der Standardwert `0x49` kollidiert mit dem zweiten ADS1115; die beiden Encoder müssen daher unterschiedliche Adressen haben. Die Jumper-Belegung ist in der [Adafruit-ANO-Encoder-Anleitung](https://learn.adafruit.com/adafruit-ano-rotary-navigation-encoder-to-i2c-stemma-qt-adapter/pinouts) abgebildet.
+
+> **Achtung:** Beim ADS1115 wird A0 zum Ändern der Adresse geschlossen; beim ANO-Adapter wird der jeweilige Adressjumper geöffnet. Die gleiche Bezeichnung bedeutet hier also einen unterschiedlichen Eingriff.
+
+Die Hardware-Eingangsliste enthält Richtungstasten, mittige Taster und Drehgeber beider ANO-Encoder. Ein Drehgeber verändert einen Analog-Kanal um 20 µs je Rastung (begrenzt auf 1000–2000 µs); bei Multi-State-Kanälen schaltet er zyklisch durch die kommagetrennten Zustände. Die bisherigen Eingangs-IDs 5–8 sind den Richtungstasten des ersten Encoders zugeordnet. Die vorhandenen Joystick-IDs bleiben unverändert.
 
 ## Voraussetzungen
 

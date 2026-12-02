@@ -8,6 +8,7 @@
 #include "hardware_io.h"
 #include "SerialInterface.h"
 #include <Adafruit_ADS1X15.h>
+#include <Adafruit_seesaw.h>
 #include <Arduino.h>
 #include <Wire.h>
 #include "LittleFS.h"
@@ -28,18 +29,39 @@ const HardwareInputDef AVAILABLE_HARDWARE_INPUTS[NUM_HARDWARE_INPUTS] = {
   { 2, "Joystick L Y", 0x48, 1 },  
   { 3, "Joystick R X", 0x49, 0 },
   { 4, "Joystick R Y", 0x49, 1 },
-  { 5, "Schalter A", 0x00, 0 },
-  { 6, "Schalter B", 0x00, 0 },
-  { 7, "Taster C", 0x00, 0 },
-  { 8, "Encoder D", 0x00, 0 },
+  { 5, "ANO 1 Auf", 0x4A, 2 },
+  { 6, "ANO 1 Links", 0x4A, 3 },
+  { 7, "ANO 1 Ab", 0x4A, 4 },
+  { 8, "ANO 1 Rechts", 0x4A, 5 },
   { 9, "Joystick 3 X", 0x48, 2 },
   { 10, "Joystick 3 Y", 0x48, 3 },
   { 11, "Joystick 4 X", 0x49, 2 },
-  { 12, "Joystick 4 Y", 0x49, 3 }
+  { 12, "Joystick 4 Y", 0x49, 3 },
+  { 13, "ANO 1 Mitte", 0x4A, 1 },
+  { 14, "ANO 1 Encoder", 0x4A, 0 },
+  { 15, "ANO 2 Auf", 0x4B, 2 },
+  { 16, "ANO 2 Links", 0x4B, 3 },
+  { 17, "ANO 2 Ab", 0x4B, 4 },
+  { 18, "ANO 2 Rechts", 0x4B, 5 },
+  { 19, "ANO 2 Mitte", 0x4B, 1 },
+  { 20, "ANO 2 Encoder", 0x4B, 0 }
 };
 
 Adafruit_ADS1115 ads1;
 Adafruit_ADS1115 ads2;
+static const uint8_t ANO_ENCODER_COUNT = 2;
+static const uint8_t ANO_ENCODER_ADDRESSES[ANO_ENCODER_COUNT] = { 0x4A, 0x4B };
+static const uint8_t ANO_BUTTON_MASK = 0x3E;
+static const uint16_t ANO_PRODUCT_ID = 5740;
+static Adafruit_seesaw ano_encoders[ANO_ENCODER_COUNT] = {
+  Adafruit_seesaw(&Wire), Adafruit_seesaw(&Wire)
+};
+static bool ano_encoder_available[ANO_ENCODER_COUNT] = { false, false };
+static uint8_t cached_ano_buttons[ANO_ENCODER_COUNT] = {
+  ANO_BUTTON_MASK, ANO_BUTTON_MASK
+};
+static int32_t pending_ano_encoder_delta[ANO_ENCODER_COUNT] = { 0, 0 };
+static const uint8_t ENCODER_POLL_INTERVAL_MS = 10;
 
 // Interner Cache fuer die analogen Achsen zur Entlastung des I2C-Busses
 static int16_t cached_raw_axes[NUM_ANALOG_AXES] = {
@@ -49,6 +71,12 @@ static uint8_t current_cache_channel = 0;
 static bool ads1_available = false;
 static bool ads2_available = false;
 static const uint8_t CACHE_UPDATE_INTERVAL_MS = 2;
+
+static int8_t get_ano_encoder_index(uint8_t hw_id) {
+  if (hw_id == HARDWARE_INPUT_ANO1_ENCODER) return 0;
+  if (hw_id == HARDWARE_INPUT_ANO2_ENCODER) return 1;
+  return -1;
+}
 
 int8_t get_analog_axis_index(uint8_t hw_id) {
   if (hw_id >= 1 && hw_id <= 4) {
@@ -94,6 +122,31 @@ void init_hardware_io(void) {
     SerialInterface::printDebug(SerialInterface::Module::Hardware,
                                 "ADS1115 (0x49) erfolgreich gestartet.");
   }
+
+  for (uint8_t i = 0; i < ANO_ENCODER_COUNT; i++) {
+    if (!ano_encoders[i].begin(ANO_ENCODER_ADDRESSES[i])) {
+      SerialInterface::printError("[HW][ERROR] ANO-Encoder an I2C-Adresse 0x%02X nicht gefunden!",
+                                  ANO_ENCODER_ADDRESSES[i]);
+      continue;
+    }
+
+    uint16_t product_id = static_cast<uint16_t>(ano_encoders[i].getVersion() >> 16);
+    if (product_id != ANO_PRODUCT_ID) {
+      SerialInterface::printError("[HW][ERROR] Geraet an 0x%02X ist kein ANO-Encoder (Produkt-ID %u).",
+                                  ANO_ENCODER_ADDRESSES[i], product_id);
+      continue;
+    }
+
+    ano_encoders[i].pinModeBulk(ANO_BUTTON_MASK, INPUT_PULLUP);
+    ano_encoders[i].setEncoderPosition(0);
+    ano_encoders[i].getEncoderDelta();
+    cached_ano_buttons[i] = static_cast<uint8_t>(
+        ano_encoders[i].digitalReadBulk(ANO_BUTTON_MASK));
+    ano_encoder_available[i] = true;
+    SerialInterface::printDebug(SerialInterface::Module::Hardware,
+                                "Adafruit ANO-Encoder an 0x%02X erfolgreich gestartet.",
+                                ANO_ENCODER_ADDRESSES[i]);
+  }
   
   load_calibration();
 }
@@ -103,6 +156,8 @@ void init_hardware_io(void) {
  */
 void update_hardware_cache(void) {
   static unsigned long last_cache_update = 0;
+  static unsigned long last_encoder_update = 0;
+
   if (millis() - last_cache_update >= CACHE_UPDATE_INTERVAL_MS) {
     last_cache_update = millis();
     
@@ -112,10 +167,25 @@ void update_hardware_cache(void) {
     if (available) {
       Adafruit_ADS1115& ads = input.i2cAddress == 0x48 ? ads1 : ads2;
       cached_raw_axes[current_cache_channel] =
-          ads.readADC_SingleEnded(input.adsChannel);
+          ads.readADC_SingleEnded(input.channel);
     }
     
     current_cache_channel = (current_cache_channel + 1) % NUM_ANALOG_AXES;
+  }
+
+  if (millis() - last_encoder_update >= ENCODER_POLL_INTERVAL_MS) {
+    last_encoder_update = millis();
+    for (uint8_t i = 0; i < ANO_ENCODER_COUNT; i++) {
+      if (!ano_encoder_available[i]) continue;
+
+      cached_ano_buttons[i] = static_cast<uint8_t>(
+          ano_encoders[i].digitalReadBulk(ANO_BUTTON_MASK));
+      int64_t accumulated_delta = static_cast<int64_t>(pending_ano_encoder_delta[i]) +
+                                  ano_encoders[i].getEncoderDelta();
+      if (accumulated_delta > INT32_MAX) accumulated_delta = INT32_MAX;
+      if (accumulated_delta < INT32_MIN) accumulated_delta = INT32_MIN;
+      pending_ano_encoder_delta[i] = static_cast<int32_t>(accumulated_delta);
+    }
   }
 }
 
@@ -132,7 +202,35 @@ int16_t read_hardware_raw(uint8_t hw_id) {
     return cached_raw_axes[(uint8_t)axis_index];
   }
 
+  const HardwareInputDef& input = AVAILABLE_HARDWARE_INPUTS[hw_id];
+  int8_t encoder_index = get_ano_encoder_index(hw_id);
+  if (encoder_index >= 0 || input.channel == 0) {
+    return 0;
+  }
+
+  for (uint8_t i = 0; i < ANO_ENCODER_COUNT; i++) {
+    if (input.i2cAddress == ANO_ENCODER_ADDRESSES[i] &&
+        ano_encoder_available[i]) {
+      return (cached_ano_buttons[i] & (1U << input.channel)) == 0 ? 1 : 0;
+    }
+  }
+
   return 0;
+}
+
+int8_t get_rotary_encoder_index(uint8_t hw_id) {
+  return get_ano_encoder_index(hw_id);
+}
+
+int32_t consume_hardware_encoder_delta(uint8_t hw_id) {
+  int8_t encoder_index = get_ano_encoder_index(hw_id);
+  if (encoder_index < 0 || !ano_encoder_available[(uint8_t)encoder_index]) {
+    return 0;
+  }
+
+  int32_t delta = pending_ano_encoder_delta[(uint8_t)encoder_index];
+  pending_ano_encoder_delta[(uint8_t)encoder_index] = 0;
+  return delta;
 }
 
 const char* get_hardware_label(uint8_t hw_id) {

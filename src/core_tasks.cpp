@@ -23,6 +23,7 @@ static TaskHandle_t core0TaskHandle = NULL;
 static volatile float core0_hz = 0.0f;
 static ModelConfig localConfigCopy;
 static ModelConfig fingerprintConfig;
+static int64_t rotary_encoder_steps[2] = { 0, 0 };
 
 // Externer Bezug auf den virtuellen Rohwert-Puffer aus dem Dashboard
 extern uint16_t virtual_channel_raw[MAX_CHANNELS];
@@ -44,6 +45,46 @@ static void print_vram_status(const char *tag) {
                 (int)mon.used_pct,
                 (unsigned int)mon.free_biggest_size);
   }
+}
+
+static uint8_t count_configured_states(const char *states, size_t capacity) {
+  uint8_t count = 0;
+  bool token_has_text = false;
+
+  for (size_t i = 0; i <= capacity; i++) {
+    char ch = i < capacity ? states[i] : '\0';
+    if (ch == '\0' || ch == ',') {
+      if (token_has_text) {
+        count++;
+        token_has_text = false;
+      }
+      if (ch == '\0') break;
+    } else if (ch != ' ' && ch != '\t') {
+      token_has_text = true;
+    }
+  }
+
+  return count;
+}
+
+static uint16_t get_rotary_channel_pwm(const ChannelConfig &channel,
+                                      int64_t encoder_steps) {
+  if (channel.type == TYPE_MULTI_STATE) {
+    uint8_t state_count = count_configured_states(
+        channel.states, sizeof(channel.states));
+    if (state_count == 0) return 1500;
+    if (state_count == 1) return 1500;
+
+    int64_t state_index = encoder_steps % state_count;
+    if (state_index < 0) state_index += state_count;
+    return static_cast<uint16_t>(
+        1000 + (state_index * 1000) / (state_count - 1));
+  }
+
+  int64_t pwm = 1500 + (encoder_steps * 20);
+  if (pwm < 1000) pwm = 1000;
+  if (pwm > 2000) pwm = 2000;
+  return static_cast<uint16_t>(pwm);
 }
 #pragma endregion
 
@@ -84,6 +125,21 @@ static void core0_realtime_task(void *pvParameters) {
       liveData.channelCount = localConfigCopy.channelCount;
       liveData.protocolVersion = LIVE_CONTROL_PROTOCOL_VERSION;
       liveData.sequence = ++liveSequence;
+      const uint8_t rotary_hardware_ids[2] = {
+        HARDWARE_INPUT_ANO1_ENCODER,
+        HARDWARE_INPUT_ANO2_ENCODER
+      };
+      for (uint8_t encoder_index = 0; encoder_index < 2; encoder_index++) {
+        int32_t delta = consume_hardware_encoder_delta(
+            rotary_hardware_ids[encoder_index]);
+        rotary_encoder_steps[encoder_index] += delta;
+        if (rotary_encoder_steps[encoder_index] > 1000000000LL) {
+          rotary_encoder_steps[encoder_index] = 1000000000LL;
+        } else if (rotary_encoder_steps[encoder_index] < -1000000000LL) {
+          rotary_encoder_steps[encoder_index] = -1000000000LL;
+        }
+      }
+
       if (!configFingerprintInitialized ||
           memcmp(&fingerprintConfig, &localConfigCopy, sizeof(ModelConfig)) != 0) {
         fingerprintConfig = localConfigCopy;
@@ -95,14 +151,18 @@ static void core0_realtime_task(void *pvParameters) {
       for (int i = 0; i < localConfigCopy.channelCount && i < MAX_CHANNELS; i++) {
         uint8_t hw_id = localConfigCopy.channels[i].hardwareInputChannel;
         uint16_t raw_pwm = 1500;
+        int8_t rotary_index = get_rotary_encoder_index(hw_id);
 
         if (get_analog_axis_index(hw_id) >= 0) {
           int16_t raw_val = read_hardware_raw(hw_id);
           uint8_t db = localConfigCopy.channels[i].deadband;
           raw_pwm = read_hardware_calibrated_pwm(hw_id, raw_val, db);
-        } else if (hw_id >= 5 && hw_id <= 7) {
-          bool digital_state = (now % 2000 > 1000);
-          raw_pwm = digital_state ? 2000 : 1000;
+        } else if (rotary_index >= 0) {
+          raw_pwm = get_rotary_channel_pwm(
+              localConfigCopy.channels[i],
+              rotary_encoder_steps[static_cast<uint8_t>(rotary_index)]);
+        } else if (hw_id > 0 && hw_id < NUM_HARDWARE_INPUTS) {
+          raw_pwm = read_hardware_raw(hw_id) != 0 ? 2000 : 1000;
         } else {
           // hw_id == 0: Virtueller Geber (UI-Schalter / Dashboard Lichter)
           raw_pwm = virtual_channel_raw[i];

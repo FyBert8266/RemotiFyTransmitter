@@ -28,11 +28,16 @@ struct HardwareInputDef {
   uint8_t id;          // Eindeutige ID
   char label[16];      // Bezeichnung
   uint8_t i2cAddress;  // I2C Adresse
-  uint8_t adsChannel;  // ADS Kanal
+  uint8_t channel;     // ADS-Kanal oder Seesaw-GPIO-Pin
 };
 
 #define NUM_ANALOG_AXES 8
-#define NUM_HARDWARE_INPUTS 13
+#define NUM_HARDWARE_INPUTS 21
+
+enum : uint8_t {
+  HARDWARE_INPUT_ANO1_ENCODER = 14,
+  HARDWARE_INPUT_ANO2_ENCODER = 20
+};
 
 // Externe Deklarationen
 extern const HardwareInputDef AVAILABLE_HARDWARE_INPUTS[NUM_HARDWARE_INPUTS];
@@ -46,6 +51,8 @@ void init_hardware_io(void);
 void init_hardware_extensions(void);
 void update_hardware_cache(void); // NEU: Asynchroner Cache-Update
 int16_t read_hardware_raw(uint8_t hw_id);
+int8_t get_rotary_encoder_index(uint8_t hw_id);
+int32_t consume_hardware_encoder_delta(uint8_t hw_id);
 const char* get_hardware_label(uint8_t hw_id);
 int8_t get_analog_axis_index(uint8_t hw_id);
 uint8_t get_analog_axis_hardware_id(uint8_t axis_index);
