@@ -244,7 +244,6 @@ static void model_save_row_btn_cb(lv_event_t *e) {
   int idx = (int)(intptr_t)lv_event_get_user_data(e);
   if (!is_paired_model_config_dirty(idx)) return;
   save_paired_model_config_by_index(idx);
-  trigger_audio_feedback(AUDIO_EVENT_CLICK);
 }
 
 /**
@@ -256,7 +255,6 @@ static void model_select_row_cb(lv_event_t *e) {
   if (lv_obj_check_type(target, &lv_button_class)) return;
   int idx = (int)(intptr_t)lv_event_get_user_data(e);
   request_model_switch_with_guard(idx);
-  trigger_audio_feedback(AUDIO_EVENT_CLICK);
 }
 
 /**
@@ -265,7 +263,6 @@ static void model_select_row_cb(lv_event_t *e) {
  */
 static void start_pairing_btn_cb(lv_event_t *e) {
   start_pairing_window();
-  trigger_audio_feedback(AUDIO_EVENT_SWITCH);
 }
 
 /**
@@ -276,7 +273,6 @@ static void model_up_btn_cb(lv_event_t *e) {
   int idx = (int)(intptr_t)lv_event_get_user_data(e);
   move_paired_model_order(idx, -1);
   refresh_models_list_ui();
-  trigger_audio_feedback(AUDIO_EVENT_CLICK);
 }
 
 /**
@@ -287,7 +283,6 @@ static void model_down_btn_cb(lv_event_t *e) {
   int idx = (int)(intptr_t)lv_event_get_user_data(e);
   move_paired_model_order(idx, +1);
   refresh_models_list_ui();
-  trigger_audio_feedback(AUDIO_EVENT_CLICK);
 }
 
 /**
@@ -299,7 +294,6 @@ static void model_delete_btn_cb(lv_event_t *e) {
   delete_paired_model(idx);
   mark_paired_model_config_dirty(idx, false);
   refresh_models_list_ui();
-  trigger_audio_feedback(AUDIO_EVENT_WARNING);
 }
 
 /**

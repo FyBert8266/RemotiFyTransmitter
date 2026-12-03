@@ -863,6 +863,20 @@ static void light_control_event_cb(lv_event_t *e) {
  * @param e LVGL-Event des Lautstaerke-Sliders.
  */
 static void volume_slider_event_cb(lv_event_t *e) {
+  if (lv_event_get_code(e) == LV_EVENT_RELEASED) {
+    bool saved = save_audio_settings();
+    if (lbl_popup_vol_level && lv_obj_is_valid(lbl_popup_vol_level)) {
+      if (saved) {
+        lv_label_set_text_fmt(lbl_popup_vol_level, "Gespeichert: %u / 20",
+                              (unsigned int)get_audio_volume());
+      } else {
+        lv_label_set_text(lbl_popup_vol_level, "Speichern fehlgeschlagen");
+      }
+    }
+    return;
+  }
+
+  if (lv_event_get_code(e) != LV_EVENT_VALUE_CHANGED) return;
   lv_obj_t *slider = (lv_obj_t *)lv_event_get_target(e);
   if (!slider || !lv_obj_is_valid(slider)) return;
 
@@ -916,6 +930,7 @@ static void volume_bar_event_cb(lv_event_t *e) {
   lv_slider_set_range(slider_vol, AUDIO_VOLUME_MIN, AUDIO_VOLUME_MAX);
   lv_slider_set_value(slider_vol, get_audio_volume(), LV_ANIM_OFF);
   lv_obj_add_event_cb(slider_vol, volume_slider_event_cb, LV_EVENT_VALUE_CHANGED, NULL);
+  lv_obj_add_event_cb(slider_vol, volume_slider_event_cb, LV_EVENT_RELEASED, NULL);
 
   lv_obj_t *btn_close = lv_button_create(popup_vol_win);
   lv_obj_set_size(btn_close, 260, 34);

@@ -154,8 +154,6 @@ static void btn_confirm_pair_cb(lv_event_t *e) {
     esp_now_add_peer(&peerInfo);
 
     save_paired_models_to_fs();
-    trigger_audio_feedback(AUDIO_EVENT_MODEL_SWITCH);
-
     PairingMessage pMsg;
     memset(&pMsg, 0, sizeof(PairingMessage));
     pMsg.packetType = MSG_TYPE_PAIRING;
@@ -197,7 +195,6 @@ static void btn_reject_pair_cb(lv_event_t *e) {
   if (SerialInterface::isModuleEnabled(SerialInterface::Module::Pairing)) {
   SerialInterface::printDebug(SerialInterface::Module::Pairing, "[PAIRING] Kopplungsanfrage durch Nutzer abgelehnt.");
   }
-  trigger_audio_feedback(AUDIO_EVENT_CLICK);
   close_pairing_popup();
 }
 
@@ -487,7 +484,6 @@ void save_paired_models_to_fs(void) {
 void start_pairing_window(void) {
   pairingWindowActive = true;
   pairingWindowStartTime = millis();
-  trigger_audio_feedback(AUDIO_EVENT_SWITCH);
   if (SerialInterface::isModuleEnabled(SerialInterface::Module::Pairing)) {
   SerialInterface::printDebug(SerialInterface::Module::Pairing, "[PAIRING] 30-Sekunden Pairing-Fenster GESTARTET.");
   }
@@ -522,7 +518,6 @@ void update_pairing_manager(void) {
     if (millis() - pairingWindowStartTime >= PAIRING_WINDOW_DURATION_MS) {
       pairingWindowActive = false;
       requestShowPopup = false;
-      trigger_audio_feedback(AUDIO_EVENT_CLICK);
   if (SerialInterface::isModuleEnabled(SerialInterface::Module::Pairing)) {
       SerialInterface::printDebug(SerialInterface::Module::Pairing, "[PAIRING] Pairing-Fenster abgelaufen.");
   }

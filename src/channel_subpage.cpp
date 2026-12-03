@@ -54,10 +54,8 @@ static lv_obj_t *lbl_increment_control = NULL;
 static lv_obj_t *row_increment_control = NULL;
 static lv_obj_t *tab_setup_damping_control = NULL;
 static lv_obj_t *tab_setup_curves_control = NULL;
-static lv_obj_t *sl_damping_input = NULL;
-static lv_obj_t *sl_damping_output = NULL;
-static lv_obj_t *sl_curve_input = NULL;
-static lv_obj_t *sl_curve_output = NULL;
+static lv_obj_t *sl_hardware_input_status = NULL;
+static lv_obj_t *sl_channel_output_status = NULL;
 static int preview_channel_index = -1;
 static uint8_t preview_hardware_input = 0xFF;
 static uint8_t preview_channel_type = 0xFF;
@@ -228,10 +226,8 @@ static void cleanup_channel_config_page(void) {
   row_increment_control = NULL;
   tab_setup_damping_control = NULL;
   tab_setup_curves_control = NULL;
-  sl_damping_input = NULL;
-  sl_damping_output = NULL;
-  sl_curve_input = NULL;
-  sl_curve_output = NULL;
+  sl_hardware_input_status = NULL;
+  sl_channel_output_status = NULL;
   preview_state_initialized = false;
 
   if (SerialInterface::isModuleEnabled(SerialInterface::Module::Channels)) {
@@ -940,17 +936,13 @@ void update_channel_config_ui(void) {
   uint16_t output_pwm = previewProcessedChannelValue(
       preview_channel, raw_pwm, preview_output);
   preview_output = output_pwm;
-  if (sl_damping_input && lv_obj_is_valid(sl_damping_input)) {
-    lv_slider_set_value(sl_damping_input, input_pwm, LV_ANIM_OFF);
+  if (sl_hardware_input_status &&
+      lv_obj_is_valid(sl_hardware_input_status)) {
+    lv_slider_set_value(sl_hardware_input_status, input_pwm, LV_ANIM_OFF);
   }
-  if (sl_damping_output && lv_obj_is_valid(sl_damping_output)) {
-    lv_slider_set_value(sl_damping_output, output_pwm, LV_ANIM_OFF);
-  }
-  if (sl_curve_input && lv_obj_is_valid(sl_curve_input)) {
-    lv_slider_set_value(sl_curve_input, input_pwm, LV_ANIM_OFF);
-  }
-  if (sl_curve_output && lv_obj_is_valid(sl_curve_output)) {
-    lv_slider_set_value(sl_curve_output, output_pwm, LV_ANIM_OFF);
+  if (sl_channel_output_status &&
+      lv_obj_is_valid(sl_channel_output_status)) {
+    lv_slider_set_value(sl_channel_output_status, output_pwm, LV_ANIM_OFF);
   }
 }
 
@@ -1016,7 +1008,9 @@ void open_channel_config_page(int channel_idx) {
   lv_obj_set_scrollable(channel_config_subpage, false);
 
   static int32_t page_col_dsc[] = { LV_GRID_FR(1), LV_GRID_TEMPLATE_LAST };
-  static int32_t page_row_dsc[] = { 25, LV_GRID_FR(1), 35, LV_GRID_TEMPLATE_LAST };
+  static int32_t page_row_dsc[] = {
+    25, LV_GRID_FR(1), 10, 35, LV_GRID_TEMPLATE_LAST
+  };
   lv_obj_set_grid_dsc_array(channel_config_subpage, page_col_dsc, page_row_dsc);
   lv_obj_set_style_pad_row(channel_config_subpage, 0, 0);
 
@@ -1042,6 +1036,38 @@ void open_channel_config_page(int channel_idx) {
   lv_obj_set_grid_cell(tabview_setup, LV_GRID_ALIGN_STRETCH, 0, 1, LV_GRID_ALIGN_STRETCH, 1, 1);
   lv_obj_set_style_pad_all(tabview_setup, 0, 0);
   lv_obj_set_style_border_width(tabview_setup, 0, 0);
+
+  lv_obj_t *cont_channel_status = lv_obj_create(channel_config_subpage);
+  lv_obj_set_grid_cell(cont_channel_status, LV_GRID_ALIGN_STRETCH, 0, 1,
+                       LV_GRID_ALIGN_STRETCH, 2, 1);
+  lv_obj_set_flex_flow(cont_channel_status, LV_FLEX_FLOW_COLUMN);
+  lv_obj_set_flex_align(cont_channel_status, LV_FLEX_ALIGN_START,
+                        LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+  lv_obj_set_style_pad_all(cont_channel_status, 0, 0);
+  lv_obj_set_style_pad_row(cont_channel_status, 0, 0);
+  lv_obj_set_style_border_width(cont_channel_status, 0, 0);
+  lv_obj_set_style_radius(cont_channel_status, 0, 0);
+  lv_obj_set_style_bg_opa(cont_channel_status, LV_OPA_TRANSP, 0);
+  lv_obj_set_scrollable(cont_channel_status, false);
+
+  sl_hardware_input_status = lv_slider_create(cont_channel_status);
+  sl_channel_output_status = lv_slider_create(cont_channel_status);
+  lv_obj_t *status_sliders[] = {
+    sl_hardware_input_status, sl_channel_output_status
+  };
+  for (lv_obj_t *slider : status_sliders) {
+    lv_slider_set_range(slider, 1000, 2000);
+    lv_slider_set_value(slider, 1500, LV_ANIM_OFF);
+    lv_obj_set_size(slider, LV_PCT(100), 5);
+    lv_obj_set_clickable(slider, false);
+    lv_obj_set_style_pad_all(slider, 0, LV_PART_MAIN);
+    lv_obj_set_style_border_width(slider, 0, LV_PART_MAIN);
+    lv_obj_set_style_radius(slider, 0, LV_PART_MAIN);
+    lv_obj_set_style_radius(slider, 0, LV_PART_INDICATOR);
+    lv_obj_set_style_opa(slider, LV_OPA_TRANSP, LV_PART_KNOB);
+    lv_obj_set_style_bg_opa(slider, LV_OPA_TRANSP, LV_PART_KNOB);
+    lv_obj_set_style_border_width(slider, 0, LV_PART_KNOB);
+  }
 
   lv_obj_t *tab_setup_kopfdaten = lv_tabview_add_tab(tabview_setup, "Kopfdaten");
   lv_obj_t *tab_setup_verhalten = lv_tabview_add_tab(tabview_setup, "Verhalten");
@@ -1235,26 +1261,6 @@ void open_channel_config_page(int channel_idx) {
   CREATE_DETAIL_SPINBOX(tab_setup_daempfung, sb_damp_fwd, "Damp Fwd:", 0, 0, 100, chan.dampingForward);
   CREATE_DETAIL_SPINBOX(tab_setup_daempfung, sb_damp_ret, "Damp Ret:", 1, 0, 100, chan.dampingReturn);
 
-  lv_obj_t *lbl_damping_input = lv_label_create(tab_setup_daempfung);
-  lv_label_set_text(lbl_damping_input, "Hardware-Input:");
-  lv_obj_set_grid_cell(lbl_damping_input, LV_GRID_ALIGN_START, 0, 1, LV_GRID_ALIGN_CENTER, 2, 1);
-  sl_damping_input = lv_slider_create(tab_setup_daempfung);
-  lv_slider_set_range(sl_damping_input, 1000, 2000);
-  lv_slider_set_value(sl_damping_input, 1500, LV_ANIM_OFF);
-  lv_obj_set_width(sl_damping_input, 180);
-  lv_obj_set_clickable(sl_damping_input, false);
-  lv_obj_set_grid_cell(sl_damping_input, LV_GRID_ALIGN_END, 1, 1, LV_GRID_ALIGN_CENTER, 2, 1);
-
-  lv_obj_t *lbl_damping_output = lv_label_create(tab_setup_daempfung);
-  lv_label_set_text(lbl_damping_output, "Kanal-Output:");
-  lv_obj_set_grid_cell(lbl_damping_output, LV_GRID_ALIGN_START, 0, 1, LV_GRID_ALIGN_CENTER, 3, 1);
-  sl_damping_output = lv_slider_create(tab_setup_daempfung);
-  lv_slider_set_range(sl_damping_output, 1000, 2000);
-  lv_slider_set_value(sl_damping_output, 1500, LV_ANIM_OFF);
-  lv_obj_set_width(sl_damping_output, 180);
-  lv_obj_set_clickable(sl_damping_output, false);
-  lv_obj_set_grid_cell(sl_damping_output, LV_GRID_ALIGN_END, 1, 1, LV_GRID_ALIGN_CENTER, 3, 1);
-
   #undef CREATE_DETAIL_SPINBOX
 
   // --- TAB 5: Kurven ---
@@ -1288,26 +1294,6 @@ void open_channel_config_page(int channel_idx) {
   lv_obj_set_grid_cell(lbl_curve_gain_val, LV_GRID_ALIGN_END, 1, 1, LV_GRID_ALIGN_CENTER, 1, 1);
   lv_label_set_text_fmt(lbl_curve_gain_val, "%d%%", (int)chan.curveGain);
   lv_obj_add_event_cb(sl_curve_gain, curve_gain_slider_cb, LV_EVENT_VALUE_CHANGED, NULL);
-
-  lv_obj_t *lbl_curve_input = lv_label_create(tab_setup_kurven);
-  lv_label_set_text(lbl_curve_input, "Hardware-Input:");
-  lv_obj_set_grid_cell(lbl_curve_input, LV_GRID_ALIGN_START, 0, 1, LV_GRID_ALIGN_CENTER, 2, 1);
-  sl_curve_input = lv_slider_create(tab_setup_kurven);
-  lv_slider_set_range(sl_curve_input, 1000, 2000);
-  lv_slider_set_value(sl_curve_input, 1500, LV_ANIM_OFF);
-  lv_obj_set_width(sl_curve_input, 180);
-  lv_obj_set_clickable(sl_curve_input, false);
-  lv_obj_set_grid_cell(sl_curve_input, LV_GRID_ALIGN_END, 1, 1, LV_GRID_ALIGN_CENTER, 2, 1);
-
-  lv_obj_t *lbl_curve_output = lv_label_create(tab_setup_kurven);
-  lv_label_set_text(lbl_curve_output, "Kanal-Output:");
-  lv_obj_set_grid_cell(lbl_curve_output, LV_GRID_ALIGN_START, 0, 1, LV_GRID_ALIGN_CENTER, 3, 1);
-  sl_curve_output = lv_slider_create(tab_setup_kurven);
-  lv_slider_set_range(sl_curve_output, 1000, 2000);
-  lv_slider_set_value(sl_curve_output, 1500, LV_ANIM_OFF);
-  lv_obj_set_width(sl_curve_output, 180);
-  lv_obj_set_clickable(sl_curve_output, false);
-  lv_obj_set_grid_cell(sl_curve_output, LV_GRID_ALIGN_END, 1, 1, LV_GRID_ALIGN_CENTER, 3, 1);
 
   // --- TAB 6: Failsafe (KORRIGIERTE KOORDINATEN) ---
   lv_obj_set_grid_dsc_array(tab_setup_failsafe, col_dsc, row_dsc);
@@ -1350,7 +1336,7 @@ void open_channel_config_page(int channel_idx) {
 
   // --- UNTEN: Fixierte Aktionsleiste ---
   lv_obj_t *cont_actions = lv_obj_create(channel_config_subpage);
-  lv_obj_set_grid_cell(cont_actions, LV_GRID_ALIGN_STRETCH, 0, 1, LV_GRID_ALIGN_STRETCH, 2, 1);
+  lv_obj_set_grid_cell(cont_actions, LV_GRID_ALIGN_STRETCH, 0, 1, LV_GRID_ALIGN_STRETCH, 3, 1);
   lv_obj_set_flex_flow(cont_actions, LV_FLEX_FLOW_ROW);
   lv_obj_set_flex_align(cont_actions, LV_FLEX_ALIGN_SPACE_EVENLY, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
   lv_obj_set_style_pad_all(cont_actions, 0, 0);

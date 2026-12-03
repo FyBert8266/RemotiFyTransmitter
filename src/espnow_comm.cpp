@@ -679,7 +679,6 @@ void multi_model_btn_cb(lv_event_t *e) {
     memset(&incomingTelemetry, 0, sizeof(TelemetryMessage));
     memset(receiverMAC, 0, 6);
     on_model_page_active_model_changed(-1);
-    trigger_audio_feedback(AUDIO_EVENT_CLICK);
     lv_async_call(notify_model_switch_async_cb, (void *)(intptr_t)(-1));
   } else {
   if (SerialInterface::isModuleEnabled(SerialInterface::Module::UI)) {
@@ -696,7 +695,6 @@ void multi_model_btn_cb(lv_event_t *e) {
       hasTelemetry = false;
     }
     on_model_page_active_model_changed(modelIdx);
-    trigger_audio_feedback(AUDIO_EVENT_MODEL_SWITCH);
     lv_async_call(notify_model_switch_async_cb, (void *)(intptr_t)modelIdx);
   }
 }

@@ -11,6 +11,7 @@
 #include "channel_processor.h"
 #include "espnow_comm.h"
 #include "dashboard_page.h"
+#include "audio_module.h"
 #include "SerialInterface.h"
 #include <esp_now.h>
 #include <stdlib.h>
@@ -170,6 +171,9 @@ static void core0_realtime_task(void *pvParameters) {
       for (uint8_t encoder_index = 0; encoder_index < 2; encoder_index++) {
         int32_t delta = consume_hardware_encoder_delta(
             rotary_hardware_ids[encoder_index]);
+        if (delta != 0) {
+          trigger_audio_feedback(AUDIO_EVENT_ENCODER, delta > 0);
+        }
         rotary_encoder_steps[encoder_index] += delta;
         if (rotary_encoder_steps[encoder_index] > 1000000000LL) {
           rotary_encoder_steps[encoder_index] = 1000000000LL;
@@ -242,6 +246,12 @@ static void core0_realtime_task(void *pvParameters) {
               channel,
               rotary_encoder_steps[static_cast<uint8_t>(rotary_index)]);
         } else if (hw_id > 0 && hw_id < NUM_HARDWARE_INPUTS) {
+          bool button_edge_processed = false;
+          bool button_edge_rising = false;
+          bool toggle_output_changed = false;
+          bool toggle_output_active = false;
+          bool long_press_toggle_changed = false;
+          bool long_press_toggle_active = false;
           bool button_down = read_hardware_raw(hw_id) != 0;
           if (button_down != digital_button_candidate[i]) {
             digital_button_candidate[i] = button_down;
@@ -252,6 +262,8 @@ static void core0_realtime_task(void *pvParameters) {
               now - digital_button_candidate_since_ms[i] >=
                   DIGITAL_TOGGLE_DEBOUNCE_MS) {
             digital_button_down[i] = digital_button_candidate[i];
+            button_edge_processed = true;
+            button_edge_rising = digital_button_down[i];
             if (digital_button_down[i]) {
               digital_button_pressed_since_ms[i] =
                   digital_button_candidate_since_ms[i];
@@ -260,6 +272,8 @@ static void core0_realtime_task(void *pvParameters) {
               digital_button_latched_on_press[i] = digital_toggle_state[i];
               if (channel.behaviour == BEHAVIOUR_TOGGLE) {
                 digital_toggle_state[i] = !digital_toggle_state[i];
+                toggle_output_active = digital_toggle_state[i];
+                toggle_output_changed = true;
               }
               portEXIT_CRITICAL(&digitalToggleMux);
             } else if (channel.behaviour == BEHAVIOUR_LONG_PRESS_TOGGLE) {
@@ -268,16 +282,21 @@ static void core0_realtime_task(void *pvParameters) {
                   digital_button_pressed_since_ms[i];
               if (press_duration > LONG_PRESS_TOGGLE_THRESHOLD_MS) {
                 if (!digital_long_press_handled[i]) {
-                  portENTER_CRITICAL(&digitalToggleMux);
-                  digital_toggle_state[i] =
+                  bool new_toggle_state =
                       !digital_button_latched_on_press[i];
+                  portENTER_CRITICAL(&digitalToggleMux);
+                  digital_toggle_state[i] = new_toggle_state;
                   portEXIT_CRITICAL(&digitalToggleMux);
                   digital_long_press_handled[i] = true;
+                  long_press_toggle_changed = true;
+                  long_press_toggle_active = new_toggle_state;
                 }
               } else if (digital_button_latched_on_press[i]) {
                 portENTER_CRITICAL(&digitalToggleMux);
+                long_press_toggle_changed = digital_toggle_state[i];
                 digital_toggle_state[i] = false;
                 portEXIT_CRITICAL(&digitalToggleMux);
+                long_press_toggle_active = false;
               }
             }
           }
@@ -293,11 +312,13 @@ static void core0_realtime_task(void *pvParameters) {
                 !digital_long_press_handled[i] &&
                 now - digital_button_pressed_since_ms[i] >
                     LONG_PRESS_TOGGLE_THRESHOLD_MS) {
+              bool new_toggle_state = !digital_button_latched_on_press[i];
               portENTER_CRITICAL(&digitalToggleMux);
-              digital_toggle_state[i] =
-                  !digital_button_latched_on_press[i];
+              digital_toggle_state[i] = new_toggle_state;
               portEXIT_CRITICAL(&digitalToggleMux);
               digital_long_press_handled[i] = true;
+              long_press_toggle_changed = true;
+              long_press_toggle_active = new_toggle_state;
             }
 
             bool toggle_state;
@@ -316,6 +337,28 @@ static void core0_realtime_task(void *pvParameters) {
             portENTER_CRITICAL(&digitalToggleMux);
             digital_channel_output_state[i] = raw_pwm > 1500;
             portEXIT_CRITICAL(&digitalToggleMux);
+          }
+          if (!control_state_changed && button_edge_processed &&
+              button_edge_rising) {
+            switch (channel.behaviour) {
+              case BEHAVIOUR_MOMENTARY:
+              case BEHAVIOUR_LONG_PRESS_TOGGLE:
+                trigger_audio_feedback(AUDIO_EVENT_HARDWARE_BUTTON);
+                break;
+              case BEHAVIOUR_TOGGLE:
+              default:
+                break;
+            }
+          }
+          if (!control_state_changed && toggle_output_changed) {
+            if (channel.behaviour == BEHAVIOUR_TOGGLE) {
+              trigger_audio_feedback(AUDIO_EVENT_HARDWARE_BUTTON_TOGGLE,
+                                     toggle_output_active);
+            }
+          }
+          if (!control_state_changed && long_press_toggle_changed) {
+            trigger_audio_feedback(AUDIO_EVENT_HARDWARE_BUTTON_LATCHED,
+                                   long_press_toggle_active);
           }
         } else {
           // hw_id == 0: Virtueller Geber (UI-Schalter / Dashboard Lichter)

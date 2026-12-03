@@ -537,10 +537,16 @@ void saveConfigToFlash(const ModelConfig &config) {
   }
     return;
   }
-  file.write((const uint8_t *)&config, sizeof(ModelConfig));
+  size_t written = file.write((const uint8_t *)&config, sizeof(ModelConfig));
   file.close();
+  if (written != sizeof(ModelConfig)) {
+    SerialInterface::printError("[MODEL][ERROR] Konfiguration '%s' wurde nicht vollstaendig gespeichert.",
+                                config.modelName);
+    return;
+  }
   lastSavedConfig = currentConfig;  // Speicherstand synchronisieren
   saveLastUsedModelName(config.modelName);
+  trigger_audio_feedback(AUDIO_EVENT_SETTINGS_SAVED);
   if (SerialInterface::isModuleEnabled(SerialInterface::Module::Models)) {
   SerialInterface::printDebug(SerialInterface::Module::Models, "[DEBUG] Modell '%s' erfolgreich im Flash gespeichert.\n", config.modelName);
   }
@@ -685,7 +691,6 @@ static void move_channel_order(int channel_idx, int direction) {
 
   check_config_changes();
   build_channel_list_page();
-  trigger_audio_feedback(AUDIO_EVENT_CLICK);
 }
 
 static void channel_move_up_cb(lv_event_t *e) {
@@ -840,7 +845,6 @@ static void btn_esp_send_event_cb(lv_event_t *e) {
     if (!is_config_changed) return;
     is_holding_send_btn = true;
     send_btn_press_start_ms = millis();
-    trigger_audio_feedback(AUDIO_EVENT_CLICK);
   if (SerialInterface::isModuleEnabled(SerialInterface::Module::Models)) {
     SerialInterface::printDebug(SerialInterface::Module::Models, "[DEBUG] 'Rcv Senden'-Button gedrueckt - Halte-Timer gestartet...");
   }

@@ -74,7 +74,7 @@ uint8_t get_analog_axis_hardware_id(uint8_t axis_index);
 
 // Kalibrierungs-Funktionen
 void init_calibration(void);
-void save_calibration(void);
+bool save_calibration(void);
 bool load_calibration(void);
 void reset_calibration_to_default(void);
 uint16_t read_hardware_calibrated_pwm(uint8_t hw_id, int16_t raw_val, uint8_t deadband_pct);

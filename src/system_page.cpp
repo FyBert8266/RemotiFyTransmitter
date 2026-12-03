@@ -34,6 +34,7 @@ static lv_obj_t *sw_auto_dim = NULL;
 static lv_obj_t *slider_volume = NULL;
 static lv_obj_t *lbl_volume_val = NULL;
 static lv_obj_t *sw_audio_filter = NULL;
+static lv_obj_t *lbl_audio_settings_status = NULL;
 static lv_obj_t *lbl_info_heap = NULL;
 static lv_obj_t *lbl_info_vram = NULL;
 
@@ -52,6 +53,7 @@ static void brightness_slider_cb(lv_event_t *e);
 static void auto_dim_switch_cb(lv_event_t *e);
 static void volume_slider_cb(lv_event_t *e);
 static void audio_filter_switch_cb(lv_event_t *e);
+static void audio_feedback_slider_cb(lv_event_t *e);
 static void print_vram_status(const char *tag);
 static void sender_name_save_cb(lv_event_t *e);
 static void sender_name_ta_event_cb(lv_event_t *e);
@@ -71,6 +73,46 @@ static void print_vram_status(const char *tag) {
   lv_mem_monitor(&mon);
   SerialInterface::printDebug(SerialInterface::Module::Memory, "[VRAM DIAGNOSE] [%s] Auslastung: %d%% | Frei: %zu Bytes | Fragmentation: %d%%\n", 
                 tag, (int)mon.used_pct, mon.free_size, (int)mon.frag_pct);
+  }
+}
+
+static void add_audio_feedback_slider(lv_obj_t *parent, const char *label,
+                                      AudioFeedbackCategory category) {
+  lv_obj_t *row = lv_obj_create(parent);
+  lv_obj_set_size(row, LV_PCT(100), 34);
+  lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+  lv_obj_set_flex_align(row, LV_FLEX_ALIGN_SPACE_BETWEEN,
+                        LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+  lv_obj_set_style_pad_all(row, 2, 0);
+  lv_obj_set_style_border_width(row, 0, 0);
+  lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
+  lv_obj_set_scrollable(row, false);
+
+  lv_obj_t *text = lv_label_create(row);
+  lv_label_set_text(text, label);
+  lv_obj_set_width(text, LV_PCT(58));
+  lv_label_set_long_mode(text, LV_LABEL_LONG_WRAP);
+  lv_obj_set_style_text_font(text, &lv_font_montserrat_10, 0);
+
+  lv_obj_t *slider = lv_slider_create(row);
+  lv_slider_set_range(slider, AUDIO_FEEDBACK_VOLUME_MIN,
+                      AUDIO_FEEDBACK_VOLUME_MAX);
+  lv_slider_set_value(slider, get_audio_feedback_volume(category), LV_ANIM_OFF);
+  lv_obj_set_size(slider, 40, 18);
+  lv_obj_set_flex_grow(slider, 1);
+  lv_obj_add_event_cb(slider, audio_feedback_slider_cb,
+                      LV_EVENT_VALUE_CHANGED,
+                      (void *)(uintptr_t)category);
+  lv_obj_add_event_cb(slider, audio_feedback_slider_cb, LV_EVENT_RELEASED,
+                      (void *)(uintptr_t)category);
+}
+
+static void set_audio_settings_status(bool saved) {
+  if (lbl_audio_settings_status &&
+      lv_obj_is_valid(lbl_audio_settings_status)) {
+    lv_label_set_text(lbl_audio_settings_status,
+                      saved ? "Audio-Einstellungen gespeichert"
+                            : "FEHLER: Speichern fehlgeschlagen");
   }
 }
 #pragma endregion
@@ -210,44 +252,76 @@ void build_calib_subtab(lv_obj_t *parent_side_tabview) {
 
 void build_audio_subtab(lv_obj_t *parent_side_tabview) {
   lv_obj_t *tab_audio = lv_tabview_add_tab(parent_side_tabview, "Audio");
-  lv_obj_set_flex_flow(tab_audio, LV_FLEX_FLOW_COLUMN);
-  lv_obj_set_style_pad_all(tab_audio, 8, 0);
-  lv_obj_set_style_pad_row(tab_audio, 10, 0);
+  lv_obj_set_style_pad_all(tab_audio, 2, 0);
   lv_obj_set_scrollable(tab_audio, false);
 
-  lv_obj_t *lbl_title = lv_label_create(tab_audio);
+  lv_obj_t *settings = lv_obj_create(tab_audio);
+  lv_obj_set_size(settings, LV_PCT(100), LV_PCT(100));
+  lv_obj_set_flex_flow(settings, LV_FLEX_FLOW_COLUMN);
+  lv_obj_set_style_pad_all(settings, 4, 0);
+  lv_obj_set_style_pad_row(settings, 3, 0);
+  lv_obj_set_scrollable(settings, true);
+  lv_obj_set_scrollbar_mode(settings, LV_SCROLLBAR_MODE_AUTO);
+
+  lv_obj_t *lbl_title = lv_label_create(settings);
   lv_label_set_text(lbl_title, "AUDIO & BUZZER EINSTELLUNGEN");
   lv_obj_set_style_text_font(lbl_title, &lv_font_montserrat_12, 0);
   lv_obj_set_style_text_color(lbl_title, lv_palette_main(LV_PALETTE_ORANGE), 0);
 
   // LautstÃ¤rke-Label
-  lbl_volume_val = lv_label_create(tab_audio);
+  lbl_volume_val = lv_label_create(settings);
   lv_label_set_text_fmt(lbl_volume_val, "Lautstaerke: %u / 20",
                         (unsigned int)get_audio_volume());
   lv_obj_set_style_text_font(lbl_volume_val, &lv_font_montserrat_12, 0);
 
   // LautstÃ¤rke-Slider (Stufen 1 bis 20)
-  slider_volume = lv_slider_create(tab_audio);
+  slider_volume = lv_slider_create(settings);
   lv_slider_set_range(slider_volume, AUDIO_VOLUME_MIN, AUDIO_VOLUME_MAX);
   lv_slider_set_value(slider_volume, get_audio_volume(), LV_ANIM_OFF);
-  lv_obj_set_size(slider_volume, 280, 22);
+  lv_obj_set_size(slider_volume, LV_PCT(100), 22);
   lv_obj_add_event_cb(slider_volume, volume_slider_cb, LV_EVENT_VALUE_CHANGED, NULL);
+  lv_obj_add_event_cb(slider_volume, volume_slider_cb, LV_EVENT_RELEASED, NULL);
 
-  // Event-Filter Zeile (Container)
-  lv_obj_t *row_audio = lv_obj_create(tab_audio);
-  lv_obj_set_size(row_audio, 280, 45);
+  lv_obj_t *row_audio = lv_obj_create(settings);
+  lv_obj_set_size(row_audio, LV_PCT(100), 27);
   lv_obj_set_flex_flow(row_audio, LV_FLEX_FLOW_ROW);
   lv_obj_set_flex_align(row_audio, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+  lv_obj_set_style_pad_all(row_audio, 2, 0);
   lv_obj_set_style_border_width(row_audio, 0, 0);
   lv_obj_set_style_bg_opa(row_audio, LV_OPA_TRANSP, 0);
+  lv_obj_set_scrollable(row_audio, false);
 
   lv_obj_t *lbl_sw = lv_label_create(row_audio);
-  lv_label_set_text(lbl_sw, "Audio-Ausgabe Aktiv");
+  lv_label_set_text(lbl_sw, "Audio-Ausgabe aktiv");
+  lv_obj_set_style_text_font(lbl_sw, &lv_font_montserrat_10, 0);
   
   sw_audio_filter = lv_switch_create(row_audio);
-  lv_obj_set_size(sw_audio_filter, 45, 24);
-  lv_obj_add_state(sw_audio_filter, LV_STATE_CHECKED); // StandardmÃ¤ÃŸig an
+  lv_obj_set_size(sw_audio_filter, 38, 20);
+  if (is_audio_enabled()) {
+    lv_obj_add_state(sw_audio_filter, LV_STATE_CHECKED);
+  }
   lv_obj_add_event_cb(sw_audio_filter, audio_filter_switch_cb, LV_EVENT_VALUE_CHANGED, NULL);
+
+  add_audio_feedback_slider(settings, "Touch-Flaeche",
+                            AudioFeedbackCategory::Touch);
+  add_audio_feedback_slider(settings, "Touch-Schaltflaechen",
+                            AudioFeedbackCategory::TouchButton);
+  add_audio_feedback_slider(settings, "Hardware-Taster",
+                            AudioFeedbackCategory::HardwareButton);
+  add_audio_feedback_slider(settings, "Encoder",
+                            AudioFeedbackCategory::Encoder);
+  add_audio_feedback_slider(settings, "Einstellungen gespeichert",
+                            AudioFeedbackCategory::SettingsSaved);
+  add_audio_feedback_slider(settings, "Modellstatus und Signalverlust",
+                            AudioFeedbackCategory::ModelStatus);
+  add_audio_feedback_slider(settings, "Akkuwarnungen Sender und Modell",
+                            AudioFeedbackCategory::BatteryWarning);
+
+  lbl_audio_settings_status = lv_label_create(settings);
+  lv_label_set_text(lbl_audio_settings_status,
+                    "Lautstaerke beim Loslassen gespeichert");
+  lv_obj_set_style_text_font(lbl_audio_settings_status,
+                             &lv_font_montserrat_10, 0);
 }
 
 void build_brightness_subtab(lv_obj_t *parent_side_tabview) {
@@ -417,7 +491,9 @@ static void sender_name_save_cb(lv_event_t *e) {
     if (txt && strlen(txt) > 0) {
       strncpy(sysCalibration.senderName, txt, sizeof(sysCalibration.senderName) - 1);
       sysCalibration.senderName[sizeof(sysCalibration.senderName) - 1] = '\0';
-      save_calibration(); // Speichert die gesamte SystemCalibrationConfig inkl. Namen im Flash
+      if (save_calibration()) {
+        trigger_audio_feedback(AUDIO_EVENT_SETTINGS_SAVED);
+      }
   if (SerialInterface::isModuleEnabled(SerialInterface::Module::System)) {
       SerialInterface::printSystem("[DEBUG] Sendername aktualisiert und gespeichert: '%s'", sysCalibration.senderName);
   }
@@ -479,8 +555,12 @@ static void cal_set_max_cb(lv_event_t *e) {
 }
 
 static void cal_save_cb(lv_event_t *e) {
-  save_calibration();
-  if (SerialInterface::isModuleEnabled(SerialInterface::Module::System)) {
+  (void)e;
+  bool saved = save_calibration();
+  if (saved) {
+    trigger_audio_feedback(AUDIO_EVENT_SETTINGS_SAVED);
+  }
+  if (saved && SerialInterface::isModuleEnabled(SerialInterface::Module::System)) {
   SerialInterface::printDebug(SerialInterface::Module::System, "[DEBUG] Kalibrierung und System-Einstellungen erfolgreich gespeichert.");
   }
 }
@@ -532,7 +612,8 @@ static void auto_dim_switch_cb(lv_event_t *e) {
 }
 
 static void volume_slider_cb(lv_event_t *e) {
-  if (lv_event_get_code(e) == LV_EVENT_VALUE_CHANGED) {
+  lv_event_code_t code = lv_event_get_code(e);
+  if (code == LV_EVENT_VALUE_CHANGED) {
     int32_t vol = lv_slider_get_value(slider_volume);
     set_audio_volume((uint8_t)vol);
     vol = get_audio_volume();
@@ -542,16 +623,31 @@ static void volume_slider_cb(lv_event_t *e) {
   if (SerialInterface::isModuleEnabled(SerialInterface::Module::System)) {
     SerialInterface::printDebug(SerialInterface::Module::System, "[DEBUG] Lautstaerke Stufe geandert auf: %d\n", (int)vol);
   }
+  } else if (code == LV_EVENT_RELEASED) {
+    set_audio_settings_status(save_audio_settings());
   }
 }
 
 static void audio_filter_switch_cb(lv_event_t *e) {
   if (lv_event_get_code(e) == LV_EVENT_VALUE_CHANGED) {
     bool active = lv_obj_has_state(sw_audio_filter, LV_STATE_CHECKED);
-    set_audio_enabled(active);
+    set_audio_settings_status(set_audio_enabled(active));
   if (SerialInterface::isModuleEnabled(SerialInterface::Module::System)) {
     SerialInterface::printDebug(SerialInterface::Module::System, "[DEBUG] Audio-Ausgabe Schalter: %s\n", active ? "EIN" : "AUS");
   }
+  }
+}
+
+static void audio_feedback_slider_cb(lv_event_t *e) {
+  AudioFeedbackCategory category = static_cast<AudioFeedbackCategory>(
+      (uintptr_t)lv_event_get_user_data(e));
+  lv_event_code_t code = lv_event_get_code(e);
+  if (code == LV_EVENT_VALUE_CHANGED) {
+    lv_obj_t *slider = (lv_obj_t *)lv_event_get_target(e);
+    set_audio_feedback_volume(
+        category, (uint8_t)lv_slider_get_value(slider));
+  } else if (code == LV_EVENT_RELEASED) {
+    set_audio_settings_status(save_audio_settings());
   }
 }
 
@@ -575,6 +671,7 @@ void cleanup_system_page(void) {
   slider_volume = NULL;
   lbl_volume_val = NULL;
   sw_audio_filter = NULL;
+  lbl_audio_settings_status = NULL;
   lbl_info_heap = NULL;
   lbl_info_vram = NULL;
   is_auto_dimmed = false;

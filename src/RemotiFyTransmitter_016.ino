@@ -59,6 +59,7 @@ lv_obj_t *status_bar = NULL;
 static int32_t last_active_idx = -1;
 lv_chart_series_t *ser_battery = NULL;
 unsigned long last_touch_time = 0;
+static bool touch_was_active = false;
 
 // ============================================================
 // DISPLAY & TOUCH CALLBACKS
@@ -84,7 +85,12 @@ void my_touchpad_read(lv_indev_t *indev, lv_indev_data_t *data) {
 
   if (!touched) {
     data->state = LV_INDEV_STATE_RELEASED;
+    touch_was_active = false;
   } else {
+    if (!touch_was_active) {
+      queue_audio_touch_feedback();
+    }
+    touch_was_active = true;
     data->state = LV_INDEV_STATE_PRESSED;
     data->point.x = (int32_t)touchX;
     data->point.y = (int32_t)touchY;
@@ -169,6 +175,7 @@ void build_professional_rc_ui() {
 
   last_active_idx = 0;
   build_dashboard_tab(tab_dashboard);
+  register_audio_touch_targets(lv_screen_active());
 }
 
 
@@ -242,6 +249,12 @@ void loop() {
   SerialInterface::update();
   lv_tick_inc(4);
   lv_timer_handler();
+  static unsigned long lastAudioTargetScan = 0;
+  if (millis() - lastAudioTargetScan >= 100) {
+    lastAudioTargetScan = millis();
+    register_audio_touch_targets(lv_screen_active());
+  }
+  update_audio_feedback();
   check_config_changes();
   update_pairing_manager(); // WICHTIG: RegelmÃ¤ÃŸige ÃœberprÃ¼fung des Pairing-Managers (fÃ¼r thread-sichere Popups & Timeout)
   process_pending_received_config(); // Entkoppelte Verarbeitung komplett empfangener Config-Chunks ausserhalb onDataReceive()

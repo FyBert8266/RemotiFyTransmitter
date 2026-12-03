@@ -97,11 +97,6 @@ void sendModelConfig(const ModelConfig &config, const uint8_t *peer_mac);
  */
 void update_top_bar_ui(lv_obj_t *parent_cont);
 
-/**
- * @brief Triggert akustisches Feedback.
- */
-void trigger_audio_feedback(uint8_t event_id);
-
 void request_model_config_from_peer(const uint8_t *peer_mac);
 
 void process_pending_received_config(void);

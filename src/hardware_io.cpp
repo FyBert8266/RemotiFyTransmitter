@@ -337,11 +337,20 @@ void reset_calibration_to_default(void) {
   sysCalibration.autoDimEnabled = 0;     // Standard Auto-Dimming: Aus (0)
 }
 
-void save_calibration(void) {
+bool save_calibration(void) {
   fs::File file = LittleFS.open("/calibration.bin", FILE_WRITE);
-  if (!file) return;
-  file.write((const uint8_t*)&sysCalibration, sizeof(SystemCalibrationConfig));
+  if (!file) {
+    SerialInterface::printError("[HW][ERROR] Kalibrierung kann nicht zum Speichern geoeffnet werden.");
+    return false;
+  }
+  size_t written = file.write((const uint8_t*)&sysCalibration,
+                              sizeof(SystemCalibrationConfig));
   file.close();
+  if (written != sizeof(SystemCalibrationConfig)) {
+    SerialInterface::printError("[HW][ERROR] Kalibrierung wurde nicht vollstaendig gespeichert.");
+    return false;
+  }
+  return true;
 }
 
 bool load_calibration(void) {
