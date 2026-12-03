@@ -86,7 +86,6 @@ static void play_tone_at_volume(uint32_t frequency, uint32_t duration_ms,
 static void stop_audio_output(void *arg) {
   (void)arg;
   ledcWrite(AUDIO_LEDC_CHANNEL, 0);
-  digitalWrite(AUDIO_EN_PIN, HIGH);
 }
 
 static void touch_feedback_timer_cb(void *arg) {
@@ -127,12 +126,10 @@ static void play_tone_at_volume(uint32_t frequency, uint32_t duration_ms,
   esp_timer_stop(audio_stop_timer);
   ledcWriteTone(AUDIO_LEDC_CHANNEL, frequency);
   ledcWrite(AUDIO_LEDC_CHANNEL, get_audio_duty(volume));
-  digitalWrite(AUDIO_EN_PIN, LOW);
   esp_err_t timer_result = esp_timer_start_once(
       audio_stop_timer, (uint64_t)duration_ms * 1000U);
   if (timer_result != ESP_OK) {
     ledcWrite(AUDIO_LEDC_CHANNEL, 0);
-    digitalWrite(AUDIO_EN_PIN, HIGH);
     SerialInterface::printError("[AUDIO][ERROR] Abschalttimer konnte nicht gestartet werden (Fehler %d).",
                                 (int)timer_result);
   }
@@ -355,7 +352,7 @@ void init_audio_module(void) {
 
   // IO4 als Ausgang fÃ¼r Audio-Enable konfigurieren
   pinMode(AUDIO_EN_PIN, OUTPUT);
-  digitalWrite(AUDIO_EN_PIN, HIGH);
+  digitalWrite(AUDIO_EN_PIN, audio_system_enabled ? LOW : HIGH);
 
   // Use variable LEDC duty to control the speaker's PWM signal amplitude.
   double pwm_frequency = ledcSetup(AUDIO_LEDC_CHANNEL, 1000,
@@ -411,7 +408,7 @@ bool set_audio_enabled(bool enable) {
     }
     ledcWrite(AUDIO_LEDC_CHANNEL, 0);
   }
-  digitalWrite(AUDIO_EN_PIN, HIGH);
+  digitalWrite(AUDIO_EN_PIN, enable ? LOW : HIGH);
 
   if (SerialInterface::isModuleEnabled(SerialInterface::Module::Audio)) {
   SerialInterface::printDebug(SerialInterface::Module::Audio, "[AUDIO] Audio-Ausgabe ist nun %s.", enable ? "AKTIVIERT" : "DEAKTIVIERT");
