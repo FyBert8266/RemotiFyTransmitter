@@ -25,6 +25,7 @@ static volatile float core0_hz = 0.0f;
 static ModelConfig localConfigCopy;
 static ModelConfig fingerprintConfig;
 static int64_t rotary_encoder_steps[2] = { 0, 0 };
+static int64_t rotary_channel_steps[MAX_CHANNELS] = { 0 };
 static float stick_target_pwm[MAX_CHANNELS];
 static unsigned long stick_last_update_ms[MAX_CHANNELS] = { 0 };
 static uint8_t tracked_hardware_input[MAX_CHANNELS] = { 0 };
@@ -125,6 +126,44 @@ static uint16_t get_rotary_channel_pwm(const ChannelConfig &channel,
   if (pwm > 2000) pwm = 2000;
   return static_cast<uint16_t>(pwm);
 }
+
+static bool apply_rotary_channel_delta(int64_t &encoder_steps,
+                                       const ChannelConfig &channel,
+                                       int32_t delta) {
+  if (delta == 0) return false;
+
+  uint8_t increment = channel.increment > 0 ? channel.increment : 20;
+  int32_t min_percent = channel.constrainMin;
+  int32_t max_percent = channel.constrainMax;
+  if (min_percent < 0) min_percent = -min_percent;
+  if (max_percent < 0) max_percent = -max_percent;
+
+  int64_t min_pwm = 1500 - (static_cast<int64_t>(min_percent) * 5);
+  int64_t max_pwm = 1500 + (static_cast<int64_t>(max_percent) * 5);
+  if (channel.constrainMin == 0 && channel.constrainMax == 0) {
+    min_pwm = 1000;
+    max_pwm = 2000;
+  }
+
+  int64_t current_pwm = 1500 + (encoder_steps * increment);
+  if (delta > 0) {
+    if (current_pwm >= max_pwm) return true;
+
+    int64_t steps_to_limit = ((max_pwm - current_pwm) / increment) + 1;
+    int64_t accepted_steps = delta < steps_to_limit ? delta : steps_to_limit;
+    encoder_steps += accepted_steps;
+    return accepted_steps < delta;
+  } else {
+    if (current_pwm <= min_pwm) return true;
+
+    int64_t requested_steps = -static_cast<int64_t>(delta);
+    int64_t steps_to_limit = ((current_pwm - min_pwm) / increment) + 1;
+    int64_t accepted_steps =
+        requested_steps < steps_to_limit ? requested_steps : steps_to_limit;
+    encoder_steps -= accepted_steps;
+    return accepted_steps < requested_steps;
+  }
+}
 #pragma endregion
 
 #pragma region CORE0_REALTIME_TASK
@@ -168,12 +207,12 @@ static void core0_realtime_task(void *pvParameters) {
         HARDWARE_INPUT_ANO1_ENCODER,
         HARDWARE_INPUT_ANO2_ENCODER
       };
+      int32_t rotary_encoder_deltas[2] = { 0, 0 };
+      bool rotary_limit_reached[2] = { false, false };
       for (uint8_t encoder_index = 0; encoder_index < 2; encoder_index++) {
         int32_t delta = consume_hardware_encoder_delta(
             rotary_hardware_ids[encoder_index]);
-        if (delta != 0) {
-          trigger_audio_feedback(AUDIO_EVENT_ENCODER, delta > 0);
-        }
+        rotary_encoder_deltas[encoder_index] = delta;
         rotary_encoder_steps[encoder_index] += delta;
         if (rotary_encoder_steps[encoder_index] > 1000000000LL) {
           rotary_encoder_steps[encoder_index] = 1000000000LL;
@@ -218,6 +257,10 @@ static void core0_realtime_task(void *pvParameters) {
           digital_long_press_handled[i] = false;
           stick_target_pwm[i] = 1500.0f;
           stick_last_update_ms[i] = now;
+          if (rotary_index >= 0) {
+            rotary_channel_steps[i] =
+                rotary_encoder_steps[static_cast<uint8_t>(rotary_index)];
+          }
         }
 
         if (get_analog_axis_index(hw_id) >= 0) {
@@ -242,9 +285,20 @@ static void core0_realtime_task(void *pvParameters) {
                 hw_id, raw_val, channel.deadband);
           }
         } else if (rotary_index >= 0) {
-          raw_pwm = get_rotary_channel_pwm(
-              channel,
-              rotary_encoder_steps[static_cast<uint8_t>(rotary_index)]);
+          int64_t encoder_steps =
+              rotary_encoder_steps[static_cast<uint8_t>(rotary_index)];
+          if (channel.type == TYPE_ANALOG) {
+            uint8_t encoder_index = static_cast<uint8_t>(rotary_index);
+            if (!control_state_changed) {
+              rotary_limit_reached[encoder_index] =
+                  apply_rotary_channel_delta(
+                      rotary_channel_steps[i], channel,
+                      rotary_encoder_deltas[encoder_index]) ||
+                  rotary_limit_reached[encoder_index];
+            }
+            encoder_steps = rotary_channel_steps[i];
+          }
+          raw_pwm = get_rotary_channel_pwm(channel, encoder_steps);
         } else if (hw_id > 0 && hw_id < NUM_HARDWARE_INPUTS) {
           bool button_edge_processed = false;
           bool button_edge_rising = false;
@@ -382,6 +436,16 @@ static void core0_realtime_task(void *pvParameters) {
 
         if (strcmp(localConfigCopy.channels[i].name, "WINCH") == 0 && is_winch_locked()) {
           liveData.channelValues[i] = 1500;
+        }
+      }
+
+      for (uint8_t encoder_index = 0; encoder_index < 2; encoder_index++) {
+        int32_t delta = rotary_encoder_deltas[encoder_index];
+        if (delta != 0) {
+          trigger_audio_feedback(
+              rotary_limit_reached[encoder_index]
+                  ? AUDIO_EVENT_ENCODER_LIMIT : AUDIO_EVENT_ENCODER,
+              delta > 0);
         }
       }
 

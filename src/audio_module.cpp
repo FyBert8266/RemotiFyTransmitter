@@ -65,6 +65,7 @@ static bool signal_lost_alarm_active = false;
 static uint32_t last_signal_lost_alarm_ms = 0;
 static uint32_t last_battery_sample_ms = 0;
 static uint32_t last_encoder_feedback_ms = 0;
+static uint32_t last_encoder_limit_feedback_ms = 0;
 
 static int8_t feedback_index(AudioFeedbackCategory category) {
   switch (category) {
@@ -85,6 +86,7 @@ static void play_tone_at_volume(uint32_t frequency, uint32_t duration_ms,
 static void stop_audio_output(void *arg) {
   (void)arg;
   ledcWrite(AUDIO_LEDC_CHANNEL, 0);
+  digitalWrite(AUDIO_EN_PIN, HIGH);
 }
 
 static void touch_feedback_timer_cb(void *arg) {
@@ -125,10 +127,12 @@ static void play_tone_at_volume(uint32_t frequency, uint32_t duration_ms,
   esp_timer_stop(audio_stop_timer);
   ledcWriteTone(AUDIO_LEDC_CHANNEL, frequency);
   ledcWrite(AUDIO_LEDC_CHANNEL, get_audio_duty(volume));
+  digitalWrite(AUDIO_EN_PIN, LOW);
   esp_err_t timer_result = esp_timer_start_once(
       audio_stop_timer, (uint64_t)duration_ms * 1000U);
   if (timer_result != ESP_OK) {
     ledcWrite(AUDIO_LEDC_CHANNEL, 0);
+    digitalWrite(AUDIO_EN_PIN, HIGH);
     SerialInterface::printError("[AUDIO][ERROR] Abschalttimer konnte nicht gestartet werden (Fehler %d).",
                                 (int)timer_result);
   }
@@ -351,7 +355,7 @@ void init_audio_module(void) {
 
   // IO4 als Ausgang fÃ¼r Audio-Enable konfigurieren
   pinMode(AUDIO_EN_PIN, OUTPUT);
-  digitalWrite(AUDIO_EN_PIN, audio_system_enabled ? LOW : HIGH);
+  digitalWrite(AUDIO_EN_PIN, HIGH);
 
   // Use variable LEDC duty to control the speaker's PWM signal amplitude.
   double pwm_frequency = ledcSetup(AUDIO_LEDC_CHANNEL, 1000,
@@ -407,7 +411,7 @@ bool set_audio_enabled(bool enable) {
     }
     ledcWrite(AUDIO_LEDC_CHANNEL, 0);
   }
-  digitalWrite(AUDIO_EN_PIN, enable ? LOW : HIGH);
+  digitalWrite(AUDIO_EN_PIN, HIGH);
 
   if (SerialInterface::isModuleEnabled(SerialInterface::Module::Audio)) {
   SerialInterface::printDebug(SerialInterface::Module::Audio, "[AUDIO] Audio-Ausgabe ist nun %s.", enable ? "AKTIVIERT" : "DEAKTIVIERT");
@@ -546,6 +550,11 @@ void trigger_audio_feedback(uint8_t event_id, bool active, bool model_source) {
       frequency = active ? 1700 : 950;
       duration_ms = 22;
       break;
+    case AUDIO_EVENT_ENCODER_LIMIT:
+      category = AudioFeedbackCategory::Encoder;
+      frequency = 520;
+      duration_ms = 45;
+      break;
     case AUDIO_EVENT_SETTINGS_SAVED:
       category = AudioFeedbackCategory::SettingsSaved;
       frequency = 1850;
@@ -589,6 +598,10 @@ void trigger_audio_feedback(uint8_t event_id, bool active, bool model_source) {
     uint32_t now_ms = millis();
     if (now_ms - last_encoder_feedback_ms < 60U) return;
     last_encoder_feedback_ms = now_ms;
+  } else if (event_id == AUDIO_EVENT_ENCODER_LIMIT) {
+    uint32_t now_ms = millis();
+    if (now_ms - last_encoder_limit_feedback_ms < 60U) return;
+    last_encoder_limit_feedback_ms = now_ms;
   }
   if (event_id == AUDIO_EVENT_HARDWARE_BUTTON_TOGGLE) {
     play_tone_sequence(active ? 700 : 1450, active ? 1450 : 700,
@@ -601,6 +614,7 @@ void trigger_audio_feedback(uint8_t event_id, bool active, bool model_source) {
   }
 
   if (event_id != AUDIO_EVENT_ENCODER &&
+      event_id != AUDIO_EVENT_ENCODER_LIMIT &&
       SerialInterface::isModuleEnabled(SerialInterface::Module::Audio)) {
     SerialInterface::printDebug(SerialInterface::Module::Audio,
                                 "[AUDIO] Feedback 0x%02X bei Lautstaerke %u/20.",

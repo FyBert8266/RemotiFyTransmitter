@@ -38,6 +38,7 @@
 #define AUDIO_EVENT_BATTERY_5    0x0F
 #define AUDIO_EVENT_HARDWARE_BUTTON_TOGGLE 0x10
 #define AUDIO_EVENT_HARDWARE_BUTTON_LATCHED 0x11
+#define AUDIO_EVENT_ENCODER_LIMIT 0x12
 
 enum class AudioFeedbackCategory : uint16_t {
   Touch = 1U << 0,
