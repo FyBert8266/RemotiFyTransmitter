@@ -68,6 +68,7 @@ static lv_obj_t *lbl_popup_vol_level = NULL;
 
 // Zustandsvariablen
 static bool drivingAutoMode = true;               // true = Vollautomatik ("D"), false = Sequenziell ("M")
+static portMUX_TYPE gearModeMux = portMUX_INITIALIZER_UNLOCKED;
 static uint8_t currentActiveGear = 2;             // Startgang
 static volatile bool winchMasterEnabled = true;  // true = Sperrschalter aktiv (Kanal auf 1500 us fixiert)
 static volatile bool winchMovingIn = false;       // Status Einrollen via Touch-Button
@@ -369,6 +370,13 @@ void on_active_model_changed_ui_hook(int newModelIndex) {
                 newModelIndex);
   }
   build_dashboard_tab(tab_dashboard);
+}
+
+bool is_automatic_gear_mode_enabled(void) {
+  portENTER_CRITICAL(&gearModeMux);
+  const bool automaticMode = drivingAutoMode;
+  portEXIT_CRITICAL(&gearModeMux);
+  return automaticMode;
 }
 
 #pragma endregion
@@ -713,8 +721,12 @@ void build_dashboard_tab(lv_obj_t *parent_tab) {
 #pragma region DASHBOARD_CALLBACKS_AND_RUNTIME
 
 static void gear_mode_switch_event_cb(lv_event_t *e) {
+  (void)e;
+  portENTER_CRITICAL(&gearModeMux);
   drivingAutoMode = !drivingAutoMode;
-  if (drivingAutoMode) {
+  const bool automaticMode = drivingAutoMode;
+  portEXIT_CRITICAL(&gearModeMux);
+  if (automaticMode) {
     lv_label_set_text(lbl_gear_mode, "D");
   if (SerialInterface::isModuleEnabled(SerialInterface::Module::UI)) {
     SerialInterface::printDebug(SerialInterface::Module::UI, "[DEBUG] Getriebemodus: Vollautomatik (D)");

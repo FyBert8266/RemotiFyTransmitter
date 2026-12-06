@@ -14,6 +14,8 @@
 #include <esp_now.h>
 #include <lvgl.h>
 #include "config_types.h"
+#include "RemotiFyModel.h"
+#include "RemotiFyProtocol.h"
 
 #pragma region DEFINES_AND_CONSTANTS
 #ifndef MAX_PAIRED_MODELS
@@ -61,6 +63,10 @@ extern PairedModelInfo *pairedModels;
 extern int8_t pairedModelCount;
 extern int8_t activeModelIndex;
 extern LiveControlMessage liveMsg;
+extern remotify::ModelDefinition *activeRemotifyModel;
+extern bool activeRemotifyModelValid;
+extern bool remotifyControlReady;
+extern remotify::Telemetry incomingRemotifyTelemetry;
 #pragma endregion
 
 #pragma region FUNCTION_PROTOTYPES
@@ -100,6 +106,12 @@ void update_top_bar_ui(lv_obj_t *parent_cont);
 void request_model_config_from_peer(const uint8_t *peer_mac);
 
 void process_pending_received_config(void);
+bool requestRemotifyModelFromPeer(const uint8_t *peerMac);
+void process_pending_remotify_model(void);
+bool acceptPendingRemotifyModel(void);
+uint32_t getRemotifyModelRevision(void);
+uint32_t getRemotifySession(void);
+uint32_t getRemotifyActiveMask(void);
 
 void update_async_model_config_sender(void);
 

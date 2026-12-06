@@ -11,6 +11,7 @@
 #include <Arduino.h>
 #include <lvgl.h>
 #include "config_types.h"
+#include "RemotiFyModel.h"
 
 #pragma region CONSTANTS_AND_DEFINES
 #define PAIRING_STORAGE_FILE "/paired_models.bin"
@@ -99,6 +100,10 @@ void delete_paired_model(int modelIndex);
  */
 void move_paired_model_order(int modelIndex, int direction);
 bool ensure_paired_models_allocated(void);
+void show_remotify_model_change_popup(
+    const remotify::ModelDefinition &newDefinition,
+    const remotify::ModelDefinition *oldDefinition,
+    bool compatible, bool initialDefinition);
 #pragma endregion
 
 #endif // PAIRING_MANAGER_H

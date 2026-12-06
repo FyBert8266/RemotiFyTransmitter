@@ -164,11 +164,11 @@ void build_professional_rc_ui() {
   lv_obj_set_size(tabview, SCREEN_WIDTH, SCREEN_HEIGHT - 25);
   lv_obj_set_scrollable(tabview, false);
   
-  // Exakte Tab-Reihenfolge: Dashboard, Akku, Modelle, Configs, System
+  // Exakte Tab-Reihenfolge: Dashboard, Akku, Modelle, Profil, System
   tab_dashboard = lv_tabview_add_tab(tabview, "Dashboard");
   tab_battery = lv_tabview_add_tab(tabview, "Akku");
   tab_models = lv_tabview_add_tab(tabview, "Modelle");
-  tab_configs = lv_tabview_add_tab(tabview, "Configs");
+  tab_configs = lv_tabview_add_tab(tabview, "Profil");
   tab_system = lv_tabview_add_tab(tabview, "System");
 
   lv_obj_add_event_cb(tabview, tabview_event_cb, LV_EVENT_VALUE_CHANGED, NULL);
@@ -257,6 +257,7 @@ void loop() {
   update_audio_feedback();
   check_config_changes();
   update_pairing_manager(); // WICHTIG: RegelmÃ¤ÃŸige ÃœberprÃ¼fung des Pairing-Managers (fÃ¼r thread-sichere Popups & Timeout)
+  process_pending_remotify_model();
   process_pending_received_config(); // Entkoppelte Verarbeitung komplett empfangener Config-Chunks ausserhalb onDataReceive()
   update_async_model_config_sender(); // --- NEU: Asynchronen Config-Sender in jedem Loop-Durchlauf bedienen ---
   update_espnow_diagnostics();

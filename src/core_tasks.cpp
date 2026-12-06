@@ -13,6 +13,7 @@
 #include "dashboard_page.h"
 #include "audio_module.h"
 #include "SerialInterface.h"
+#include "RemotiFyProtocol.h"
 #include <esp_now.h>
 #include <stdlib.h>
 #include <string.h>
@@ -198,11 +199,19 @@ static void core0_realtime_task(void *pvParameters) {
       memcpy(&localConfigCopy, &currentConfig, sizeof(ModelConfig));
       portEXIT_CRITICAL(&configMux);
 
-      LiveControlMessage liveData;
-      liveData.packetType = MSG_TYPE_LIVE_DATA;
-      liveData.channelCount = localConfigCopy.channelCount;
-      liveData.protocolVersion = LIVE_CONTROL_PROTOCOL_VERSION;
+      remotify::LiveControl liveData = {};
       liveData.sequence = ++liveSequence;
+      memcpy(liveData.modelMac, receiverMAC, 6);
+      liveData.modelRevision = getRemotifyModelRevision();
+      liveData.gearboxMode = static_cast<uint8_t>(
+          is_automatic_gear_mode_enabled()
+              ? remotify::GearboxMode::Auto
+              : remotify::GearboxMode::Manual);
+      liveData.forwardGearLimit = 0;
+      liveData.activeMask = getRemotifyActiveMask();
+      for (uint8_t channel = 0; channel < remotify::kChannelCount; ++channel) {
+        liveData.channelPwm[channel] = 1500;
+      }
       const uint8_t rotary_hardware_ids[2] = {
         HARDWARE_INPUT_ANO1_ENCODER,
         HARDWARE_INPUT_ANO2_ENCODER
@@ -227,9 +236,8 @@ static void core0_realtime_task(void *pvParameters) {
         cachedConfigFingerprint = model_config_fingerprint(localConfigCopy);
         configFingerprintInitialized = true;
       }
-      liveData.configFingerprint = cachedConfigFingerprint;
-
       for (int i = 0; i < localConfigCopy.channelCount && i < MAX_CHANNELS; i++) {
+        if (i >= 16 || !(liveData.activeMask & (1UL << i))) continue;
         const ChannelConfig &channel = localConfigCopy.channels[i];
         uint8_t hw_id = channel.hardwareInputChannel;
         uint16_t raw_pwm = 1500;
@@ -432,10 +440,13 @@ static void core0_realtime_task(void *pvParameters) {
           }
         }
 
-        liveData.channelValues[i] = calculateProcessedChannelValue(localConfigCopy, i, raw_pwm);
+        uint16_t pwm = calculateProcessedChannelValue(localConfigCopy, i, raw_pwm);
+        if (pwm < 1000) pwm = 1000;
+        if (pwm > 2000) pwm = 2000;
+        liveData.channelPwm[i] = pwm;
 
         if (strcmp(localConfigCopy.channels[i].name, "WINCH") == 0 && is_winch_locked()) {
-          liveData.channelValues[i] = 1500;
+          liveData.channelPwm[i] = 1500;
         }
       }
 
@@ -464,9 +475,21 @@ static void core0_realtime_task(void *pvParameters) {
           break;
         }
       }
-      if (validTarget && liveData.channelCount > 0 && liveData.channelCount <= MAX_CHANNELS) {
-        esp_err_t sendResult = esp_now_send(targetMac, (uint8_t *)&liveData, sizeof(LiveControlMessage));
-        record_live_control_send_result(sendResult);
+      if (validTarget) {
+        uint8_t frame[96];
+        size_t frameSize = 0;
+        const uint32_t session = getRemotifySession();
+        if (!activeRemotifyModelValid || !remotifyControlReady ||
+            session == 0) {
+          record_live_control_send_result(ESP_ERR_INVALID_STATE);
+        } else if (!remotify::encodeLiveControl(
+                       frame, sizeof(frame), &frameSize, session,
+                       liveData.sequence, liveData)) {
+          record_live_control_send_result(ESP_ERR_INVALID_ARG);
+        } else {
+          esp_err_t sendResult = esp_now_send(targetMac, frame, frameSize);
+          record_live_control_send_result(sendResult);
+        }
       }
     }
 

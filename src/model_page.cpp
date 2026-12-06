@@ -1315,8 +1315,8 @@ void check_config_changes(void) {
             lv_obj_t *lbl = lv_obj_get_child(btn, 0);
             if (!lbl) continue;
             const char *txt = lv_label_get_text(lbl);
-            if (txt && (strncmp(txt, "Configs", 7) == 0)) {
-              const char *desired_txt = is_config_changed ? "Configs *" : "Configs";
+            if (txt && (strncmp(txt, "Profil", 6) == 0)) {
+              const char *desired_txt = is_config_changed ? "Profil *" : "Profil";
               if (strcmp(txt, desired_txt) != 0) {
                 lv_label_set_text(lbl, desired_txt);
                 lv_obj_invalidate(lbl);
@@ -1325,7 +1325,7 @@ void check_config_changes(void) {
               if (state_now != last_logged_changed_state) {
                 last_logged_changed_state = state_now;
   if (SerialInterface::isModuleEnabled(SerialInterface::Module::Models)) {
-                SerialInterface::printDebug(SerialInterface::Module::Models, "[DEBUG] Tab 'Configs' Markierung aktualisiert -> %s\n", desired_txt);
+                SerialInterface::printDebug(SerialInterface::Module::Models, "[DEBUG] Tab 'Profil' Markierung aktualisiert -> %s\n", desired_txt);
   }
               }
               break;
@@ -1438,23 +1438,6 @@ void build_channel_list_page(void) {
   lv_obj_t *lbl_load = lv_label_create(btn_load);
   lv_label_set_text(lbl_load, LV_SYMBOL_DIRECTORY " lokal laden");
   lv_obj_center(lbl_load);
-
-  lv_obj_t *btn_send = lv_button_create(btn_panel);
-  lv_obj_set_size(btn_send, 156, 30);
-  btn_send_ref = btn_send;
-  lv_obj_add_event_cb(btn_send, btn_esp_send_event_cb, LV_EVENT_PRESSED, NULL);
-  lv_obj_add_event_cb(btn_send, btn_esp_send_event_cb, LV_EVENT_RELEASED, NULL);
-  lv_obj_add_event_cb(btn_send, btn_esp_send_event_cb, LV_EVENT_PRESS_LOST, NULL);
-  lv_obj_t *lbl_send = lv_label_create(btn_send);
-  lv_label_set_text(lbl_send, LV_SYMBOL_DOWNLOAD " Rcv senden");
-  lv_obj_center(lbl_send);
-
-  lv_obj_t *btn_req = lv_button_create(btn_panel);
-  lv_obj_set_size(btn_req, 156, 30);
-  lv_obj_add_event_cb(btn_req, btn_esp_request_cb, LV_EVENT_CLICKED, NULL);
-  lv_obj_t *lbl_req = lv_label_create(btn_req);
-  lv_label_set_text(lbl_req, LV_SYMBOL_UPLOAD " Rcv holen");
-  lv_obj_center(lbl_req);
 
   lv_obj_t *btn_delete = lv_button_create(btn_panel);
   lv_obj_set_size(btn_delete, 156, 30);

@@ -34,6 +34,12 @@ void update_dashboard_ui(void);
 void rebuild_dynamic_gear_bar(void);
 
 /**
+ * @brief Liefert den im Dashboard gewaehlten Getriebemodus fuer die Live-Uebertragung.
+ * @return true fuer Vollautomatik (D), false fuer sequenziell (M).
+ */
+bool is_automatic_gear_mode_enabled(void);
+
+/**
  * @brief Hook bei Wechsel des aktiven Modells aus espnow_comm.cpp (via lv_async_call).
  * @param newModelIndex Neuer aktiver Modell-Index (-1 = kein Modell aktiv).
  */

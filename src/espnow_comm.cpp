@@ -27,6 +27,9 @@
 #include "audio_module.h"
 #include "pairing_manager.h"
 #include "model_page.h"
+#include "RemotiFyProtocol.h"
+#include "RemotiFyModel.h"
+#include "RemotiFyStorage.h"
 
 // Externe Deklaration der Verarbeitungsfunktion fuer empfangene Konfigurationen (model_page.cpp)
 extern void handle_received_config_logic(void);
@@ -88,6 +91,106 @@ bool hasTelemetry = false;
 
 /** @brief Zeitstempel (Millis) des letzten erfolgreichen Telemetrie-Empfangs vom aktiven Modell. */
 unsigned long lastTelemetryTime = 0;
+
+remotify::ModelDefinition *activeRemotifyModel = nullptr;
+bool activeRemotifyModelValid = false;
+bool remotifyControlReady = false;
+remotify::Telemetry incomingRemotifyTelemetry = {};
+
+#define pendingRemotifyModel (*activeRemotifyModel)
+static bool pendingRemotifyModelValid = false;
+static bool pendingRemotifyNeedsProcessing = false;
+static bool pendingRemotifyAcceptSent = false;
+static bool pendingRemotifyModelCompatible = false;
+static bool pendingRemotifyModelIsInitial = false;
+static uint8_t pendingRemotifyModelMac[6] = {0};
+static uint32_t remotifySession = 0;
+static uint32_t remotifyControlSequence = 0;
+static unsigned long remotifyModelRequestMs = 0;
+static uint8_t remotifyModelRequestRetries = 0;
+static unsigned long remotifyAcceptanceMs = 0;
+static uint8_t remotifyAcceptanceRetries = 0;
+static uint8_t *remotifyModelAssembly = nullptr;
+static uint64_t remotifyModelAssemblyMask = 0;
+static uint16_t remotifyModelAssemblyChunks = 0;
+static uint32_t remotifyModelAssemblyLength = 0;
+static uint32_t remotifyModelAssemblyCrc = 0;
+static uint32_t remotifyModelAssemblyTransaction = 0;
+static uint8_t remotifyModelAssemblyMac[6] = {0};
+static unsigned long remotifyModelAssemblyLastMs = 0;
+
+static void reset_remotify_model_assembly(void) {
+  remotifyModelAssemblyMask = 0;
+  remotifyModelAssemblyChunks = 0;
+  remotifyModelAssemblyLength = 0;
+  remotifyModelAssemblyCrc = 0;
+  remotifyModelAssemblyTransaction = 0;
+  memset(remotifyModelAssemblyMac, 0, sizeof(remotifyModelAssemblyMac));
+  remotifyModelAssemblyLastMs = 0;
+}
+
+uint32_t getRemotifyModelRevision(void) {
+  return activeRemotifyModelValid && activeRemotifyModel
+             ? activeRemotifyModel->revision
+             : 0U;
+}
+
+uint32_t getRemotifySession(void) {
+  return remotifySession;
+}
+
+uint32_t getRemotifyActiveMask(void) {
+  if (!activeRemotifyModelValid || !activeRemotifyModel) return 0;
+  uint32_t activeMask = 0;
+  for (uint8_t i = 0; i < 16U; ++i) {
+    if (activeRemotifyModel->channels[i].active) activeMask |= (1UL << i);
+  }
+  return activeMask;
+}
+
+bool requestRemotifyModelFromPeer(const uint8_t *peerMac) {
+  if (!peerMac || !ensure_paired_models_allocated()) return false;
+  if (remotifyModelAssembly == nullptr) {
+    remotifyModelAssembly = static_cast<uint8_t *>(
+        heap_caps_malloc(remotify::kMaximumModelSize, MALLOC_CAP_8BIT));
+    if (remotifyModelAssembly == nullptr) {
+      SerialInterface::printError(
+          "[REMOTIFY] Kein Speicher fuer Modelluebertragung verfuegbar.");
+      return false;
+    }
+  }
+  bool paired = false;
+  for (int i = 0; i < MAX_PAIRED_MODELS; ++i) {
+    if (pairedModels[i].isPaired &&
+        memcmp(pairedModels[i].macAddress, peerMac, 6) == 0) {
+      paired = true;
+      break;
+    }
+  }
+  if (!paired) return false;
+  remotifySession = esp_random();
+  if (remotifySession == 0) remotifySession = millis() | 1U;
+  activeRemotifyModelValid = false;
+  remotifyControlReady = false;
+  pendingRemotifyModelValid = false;
+  pendingRemotifyNeedsProcessing = false;
+  pendingRemotifyAcceptSent = false;
+  remotifyModelRequestMs = millis();
+  remotifyModelRequestRetries = 0;
+  remotifyAcceptanceMs = 0;
+  remotifyAcceptanceRetries = 0;
+  reset_remotify_model_assembly();
+
+  uint8_t frame[remotify::kFrameHeaderSize + remotify::kFrameCrcSize];
+  size_t frameSize = 0;
+  if (!remotify::encodeHeader(
+          frame, sizeof(frame), &frameSize,
+          static_cast<uint8_t>(remotify::MessageType::ModelGet), 0,
+          remotifySession, ++remotifyControlSequence, 0, nullptr)) {
+    return false;
+  }
+  return esp_now_send(peerMac, frame, frameSize) == ESP_OK;
+}
 
 /** @brief Array von Zeigern auf die LVGL-Schaltflaechen der Top-Bar. */
 lv_obj_t *model_btn_array[MAX_VISIBLE_TOP_BAR];
@@ -170,6 +273,93 @@ void process_pending_received_config(void) {
   handle_received_config_logic();
 }
 
+bool acceptPendingRemotifyModel(void) {
+  if (!pendingRemotifyModelValid || !pendingRemotifyModelCompatible ||
+      !remotify::validateModelDefinition(pendingRemotifyModel)) {
+    return false;
+  }
+  activeRemotifyModelValid = true;
+  remotifyControlReady = false;
+
+  remotify::ControlAcceptance acceptance = {};
+  memcpy(acceptance.modelMac, pendingRemotifyModel.modelMac, 6);
+  acceptance.modelRevision = pendingRemotifyModel.revision;
+  acceptance.modelFingerprint = pendingRemotifyModel.fingerprint;
+  uint8_t frame[remotify::kFrameHeaderSize + 14 +
+                remotify::kFrameCrcSize];
+  size_t frameSize = 0;
+  if (!remotify::encodeControlAcceptance(
+          frame, sizeof(frame), &frameSize, remotifySession,
+          ++remotifyControlSequence, acceptance)) {
+    return false;
+  }
+  if (esp_now_send(pendingRemotifyModelMac, frame, frameSize) != ESP_OK) {
+    SerialInterface::printError(
+        "[REMOTIFY] CONTROL_ACCEPT konnte nicht gesendet werden.");
+    return false;
+  }
+  pendingRemotifyAcceptSent = true;
+  remotifyAcceptanceMs = millis();
+  return true;
+}
+
+void process_pending_remotify_model(void) {
+  const unsigned long now = millis();
+  if (pendingRemotifyModelValid && pendingRemotifyAcceptSent &&
+      !remotifyControlReady && now - remotifyAcceptanceMs >= 500U &&
+      remotifyAcceptanceRetries < remotify::kRetryCount) {
+    ++remotifyAcceptanceRetries;
+    pendingRemotifyAcceptSent = false;
+    acceptPendingRemotifyModel();
+  }
+  if (!pendingRemotifyModelValid && activeModelIndex >= 0 &&
+      remotifySession != 0 && !remotifyControlReady &&
+      now - remotifyModelRequestMs >= 3000U &&
+      remotifyModelRequestRetries < remotify::kRetryCount) {
+    const uint8_t retryNumber = remotifyModelRequestRetries + 1U;
+    requestRemotifyModelFromPeer(receiverMAC);
+    remotifyModelRequestRetries = retryNumber;
+  }
+  if (!pendingRemotifyModelValid || !pendingRemotifyNeedsProcessing) return;
+  pendingRemotifyNeedsProcessing = false;
+  remotify::ModelDefinition *accepted =
+      static_cast<remotify::ModelDefinition *>(
+          heap_caps_malloc(sizeof(remotify::ModelDefinition),
+                           MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  if (accepted == nullptr) {
+    accepted = static_cast<remotify::ModelDefinition *>(
+        heap_caps_malloc(sizeof(remotify::ModelDefinition), MALLOC_CAP_8BIT));
+  }
+  if (accepted == nullptr) {
+    SerialInterface::printError(
+        "[REMOTIFY] Kein Speicher fuer Konfigurationsvergleich verfuegbar.");
+    pendingRemotifyNeedsProcessing = true;
+    return;
+  }
+  const bool hasAccepted = remotify::loadStoredModelDefinition(
+      pendingRemotifyModel.modelMac, accepted);
+  pendingRemotifyModelIsInitial = !hasAccepted;
+  pendingRemotifyModelCompatible =
+      !hasAccepted ||
+      remotify::isModelChangeCompatible(*accepted, pendingRemotifyModel);
+
+  if (hasAccepted &&
+      accepted->fingerprint == pendingRemotifyModel.fingerprint) {
+    activeRemotifyModelValid = true;
+    pendingRemotifyModelCompatible = true;
+    if (!pendingRemotifyAcceptSent) acceptPendingRemotifyModel();
+    heap_caps_free(accepted);
+    return;
+  }
+
+  show_remotify_model_change_popup(
+      pendingRemotifyModel,
+      hasAccepted ? accepted : nullptr,
+      pendingRemotifyModelCompatible,
+      pendingRemotifyModelIsInitial);
+  heap_caps_free(accepted);
+}
+
 #pragma endregion
 
 #pragma region INTERNAL_VRAM_DIAGNOSE
@@ -203,13 +393,220 @@ static void onDataReceive(const uint8_t *macAddr, const uint8_t *incomingData, i
   }
   if (!ensure_paired_models_allocated()) return;
 
-  uint8_t packetType = incomingData[0];
+  remotify::FrameHeader frameHeader = {};
+  const uint8_t *framePayload = nullptr;
+  if (!remotify::decodeHeader(incomingData, static_cast<size_t>(len),
+                              &frameHeader, &framePayload)) {
+    return;
+  }
 
+  if (frameHeader.type ==
+      static_cast<uint8_t>(remotify::MessageType::Hello)) {
+    remotify::PairingControl pairing = {};
+    if (remotify::decodePairingControl(
+            incomingData, static_cast<size_t>(len), frameHeader.type,
+            &pairing, nullptr) &&
+        pairing.action ==
+            static_cast<uint8_t>(remotify::PairingAction::Discover) &&
+        memcmp(pairing.targetMac, macAddr, sizeof(pairing.targetMac)) == 0) {
+      handle_discovered_peer_during_pairing(
+          macAddr, pairing.modelName, pairing.nonce);
+    }
+    return;
+  }
+
+  if (frameHeader.type == static_cast<uint8_t>(remotify::MessageType::Ack)) {
+    remotify::PairingControl pairing = {};
+    if (remotify::decodePairingControl(
+            incomingData, static_cast<size_t>(len), frameHeader.type,
+            &pairing, nullptr) &&
+        pairing.action ==
+            static_cast<uint8_t>(remotify::PairingAction::Accepted) &&
+        memcmp(pairing.targetMac, macAddr, sizeof(pairing.targetMac)) == 0) {
+      handle_pairing_ack(macAddr, pairing.nonce);
+    }
+    return;
+  }
+
+  int senderIndex = -1;
+  for (int i = 0; i < MAX_PAIRED_MODELS; ++i) {
+    if (pairedModels[i].isPaired &&
+        memcmp(pairedModels[i].macAddress, macAddr, 6) == 0) {
+      senderIndex = i;
+      break;
+    }
+  }
+  if (senderIndex < 0) {
+    return;
+  }
+
+  if (frameHeader.type ==
+      static_cast<uint8_t>(remotify::MessageType::ModelChunk)) {
+    remotify::ModelChunk chunk = {};
+    uint32_t session = 0;
+    uint32_t transaction = 0;
+    if (!remotify::decodeModelChunk(incomingData, static_cast<size_t>(len),
+                                    &chunk, &session, &transaction) ||
+        session != remotifySession ||
+        pendingRemotifyModelValid ||
+        (activeModelIndex >= 0 && activeModelIndex != senderIndex)) {
+      return;
+    }
+    if (remotifyModelAssemblyLastMs != 0 &&
+        millis() - remotifyModelAssemblyLastMs > 3000U) {
+      reset_remotify_model_assembly();
+    }
+    if (remotifyModelAssemblyMask == 0) {
+      remotifyModelAssemblyChunks = chunk.totalChunks;
+      remotifyModelAssemblyLength = chunk.totalLength;
+      remotifyModelAssemblyCrc = chunk.totalCrc;
+      remotifyModelAssemblyTransaction = transaction;
+      memcpy(remotifyModelAssemblyMac, macAddr, 6);
+    }
+    if (chunk.totalChunks != remotifyModelAssemblyChunks ||
+        chunk.totalLength != remotifyModelAssemblyLength ||
+        chunk.totalCrc != remotifyModelAssemblyCrc ||
+        transaction != remotifyModelAssemblyTransaction ||
+        memcmp(remotifyModelAssemblyMac, macAddr, 6) != 0) {
+      reset_remotify_model_assembly();
+      return;
+    }
+    const uint64_t bit = 1ULL << chunk.index;
+    const size_t offset =
+        static_cast<size_t>(chunk.index) * remotify::kChunkPayloadSize;
+    if (remotifyModelAssemblyMask & bit) {
+      if (memcmp(remotifyModelAssembly + offset, chunk.data,
+                 chunk.dataLength) != 0) {
+        reset_remotify_model_assembly();
+      }
+      return;
+    }
+    memcpy(    remotifyModelAssembly + offset, chunk.data, chunk.dataLength);
+    remotifyModelAssemblyMask |= bit;
+    remotifyModelAssemblyLastMs = millis();
+    const uint64_t expectedMask =
+        (1ULL << remotifyModelAssemblyChunks) - 1ULL;
+    if (remotifyModelAssemblyMask == expectedMask) {
+      if (remotify::crc32(remotifyModelAssembly,
+                          remotifyModelAssemblyLength) !=
+              remotifyModelAssemblyCrc ||
+          !remotify::decodeModelDefinition(
+              remotifyModelAssembly, remotifyModelAssemblyLength,
+              &pendingRemotifyModel) ||
+          memcmp(pendingRemotifyModel.modelMac, macAddr, 6) != 0) {
+        reset_remotify_model_assembly();
+        return;
+      }
+      memcpy(pendingRemotifyModelMac, macAddr, 6);
+      pendingRemotifyModelValid = true;
+      pendingRemotifyNeedsProcessing = true;
+      pendingRemotifyAcceptSent = false;
+      reset_remotify_model_assembly();
+      heap_caps_free(remotifyModelAssembly);
+      remotifyModelAssembly = nullptr;
+    }
+    return;
+  }
+
+  if (frameHeader.type ==
+      static_cast<uint8_t>(remotify::MessageType::ControlReady)) {
+    remotify::ControlReady ready = {};
+    if (!remotify::decodeControlReady(incomingData, static_cast<size_t>(len),
+                                      &ready) ||
+        frameHeader.session != remotifySession) {
+      return;
+    }
+    const bool matches = pendingRemotifyModelValid &&
+        memcmp(ready.modelMac, pendingRemotifyModel.modelMac, 6) == 0 &&
+        ready.modelRevision == pendingRemotifyModel.revision &&
+        ready.modelFingerprint == pendingRemotifyModel.fingerprint;
+    if (matches && ready.accepted) {
+      if (!remotify::saveStoredModelDefinition(pendingRemotifyModel)) {
+        activeRemotifyModelValid = false;
+        remotifyControlReady = false;
+        pendingRemotifyAcceptSent = false;
+        SerialInterface::printError(
+            "[REMOTIFY] Bestaetigte Modellreferenz konnte nicht gespeichert werden; Steuerung bleibt gesperrt.");
+        return;
+      }
+      activeRemotifyModelValid = true;
+      remotifyControlReady = true;
+      pendingRemotifyModelValid = false;
+      pendingRemotifyAcceptSent = false;
+      remotifyAcceptanceRetries = 0;
+      pairedModels[senderIndex].lastTelemetryTime = millis();
+    } else {
+      remotifyControlReady = false;
+      pendingRemotifyAcceptSent = false;
+      SerialInterface::printError(
+          "[REMOTIFY] CONTROL_READY abgelehnt oder stimmt nicht mit Modellrevision/Fingerprint ueberein.");
+    }
+    return;
+  }
+
+  if (frameHeader.type ==
+      static_cast<uint8_t>(remotify::MessageType::Telemetry)) {
+    remotify::Telemetry telemetry = {};
+    uint32_t session = 0;
+    if (!remotify::decodeTelemetry(incomingData, static_cast<size_t>(len),
+                                   &telemetry, &session) ||
+        session != remotifySession ||
+        memcmp(telemetry.modelMac, macAddr, 6) != 0) {
+      return;
+    }
+    incomingRemotifyTelemetry = telemetry;
+    TelemetryMessage translated = {};
+    translated.packetType = MSG_TYPE_TELEMETRY;
+    translated.currentGear = 0;
+    if (activeRemotifyModelValid) {
+      for (const remotify::ChannelDefinition &channel :
+           activeRemotifyModel->channels) {
+        if (!channel.active ||
+            channel.role != remotify::ChannelRole::GEARBOX ||
+            channel.type != remotify::ChannelType::MultiState) {
+          continue;
+        }
+        for (uint8_t state = 0; state < channel.stateCount; ++state) {
+          if (channel.statePwm[state] != telemetry.actualGearPwm) continue;
+          if (strcmp(channel.stateName[state], "N") == 0) {
+            translated.currentGear = 0;
+          } else if (channel.stateName[state][0] == 'R') {
+            translated.currentGear = 0;
+          } else {
+            translated.currentGear = static_cast<uint8_t>(
+                atoi(channel.stateName[state]));
+          }
+          break;
+        }
+        break;
+      }
+    }
+    translated.failsafeActive = (telemetry.statusFlags & 0x0001U) != 0;
+    translated.configMismatch = !remotifyControlReady;
+    translated.liveDataReceived =
+        (telemetry.statusFlags & 0x0010U) != 0;
+    translated.configReceived = remotifyControlReady;
+    translated.rssi = static_cast<int8_t>(telemetry.rssi);
+    pairedModels[senderIndex].telemetry = translated;
+    pairedModels[senderIndex].hasTelemetry = true;
+    pairedModels[senderIndex].lastTelemetryTime = millis();
+    if (activeModelIndex == senderIndex) {
+      incomingTelemetry = translated;
+      hasTelemetry = true;
+      lastTelemetryTime = millis();
+    }
+    return;
+  }
+
+  // Framed-only mode: legacy raw structs are not accepted as RemotiFy messages.
+  return;
+
+#if 0
   if (SerialInterface::isModuleEnabled(SerialInterface::Module::EspNow)) {
   SerialInterface::printDebug(SerialInterface::Module::EspNow, "[ESP-NOW DEBUG] Paket empfangen! Absender-MAC: %02X:%02X:%02X:%02X:%02X:%02X | Typ: 0x%02X | Laenge: %d",
                                macAddr[0], macAddr[1], macAddr[2],
                                macAddr[3], macAddr[4], macAddr[5],
-                               packetType, len);
+                               incomingData[0], len);
   }
 
   int senderIndex = -1;
@@ -434,6 +831,7 @@ static void onDataReceive(const uint8_t *macAddr, const uint8_t *incomingData, i
       break;
     }
   }
+#endif
 }
 #pragma endregion
 
@@ -442,6 +840,22 @@ static void onDataReceive(const uint8_t *macAddr, const uint8_t *incomingData, i
  * @brief Initialisiert das ESP-NOW Kommunikationsmodul und registriert den Empfangs-Callback.
  */
 void init_espnow_comm(void) {
+  if (activeRemotifyModel == nullptr) {
+    activeRemotifyModel = static_cast<remotify::ModelDefinition *>(
+        heap_caps_malloc(sizeof(remotify::ModelDefinition),
+                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (activeRemotifyModel == nullptr) {
+      activeRemotifyModel = static_cast<remotify::ModelDefinition *>(
+          heap_caps_malloc(sizeof(remotify::ModelDefinition), MALLOC_CAP_8BIT));
+    }
+    if (activeRemotifyModel == nullptr) {
+      SerialInterface::printError(
+          "[REMOTIFY] Kein Speicher fuer Modelldefinition verfuegbar.");
+      return;
+    }
+    memset(activeRemotifyModel, 0, sizeof(*activeRemotifyModel));
+  }
+
   WiFi.mode(WIFI_STA);
   esp_wifi_set_channel(1, WIFI_SECOND_CHAN_NONE);
 
@@ -661,21 +1075,14 @@ void multi_model_btn_cb(lv_event_t *e) {
     return;
   }
 
-  bool isOffline = (millis() - pairedModels[modelIdx].lastTelemetryTime > 2000);
-  if (isOffline) {
-  if (SerialInterface::isModuleEnabled(SerialInterface::Module::UI)) {
-    SerialInterface::printError("[TOP-BAR DEBUG] Kann nicht verbinden: Empfaenger ist OFFLINE!");
-  }
-    trigger_audio_feedback(AUDIO_EVENT_WARNING);
-    return;
-  }
-
   if (activeModelIndex == modelIdx) {
   if (SerialInterface::isModuleEnabled(SerialInterface::Module::UI)) {
     SerialInterface::printDebug(SerialInterface::Module::UI, "[TOP-BAR DEBUG] Aktives Modell %d abgemeldet (Trennung).", modelIdx);
   }
     activeModelIndex = -1;
     hasTelemetry = false;
+    remotifyControlReady = false;
+    remotifySession = 0;
     memset(&incomingTelemetry, 0, sizeof(TelemetryMessage));
     memset(receiverMAC, 0, 6);
     on_model_page_active_model_changed(-1);
@@ -687,6 +1094,10 @@ void multi_model_btn_cb(lv_event_t *e) {
   }
     activeModelIndex = modelIdx;
     memcpy(receiverMAC, pairedModels[modelIdx].macAddress, 6);
+    if (!requestRemotifyModelFromPeer(receiverMAC)) {
+      SerialInterface::printError(
+          "[REMOTIFY] Modellabfrage konnte nicht gestartet werden.");
+    }
     if (pairedModels[modelIdx].hasTelemetry) {
       incomingTelemetry = pairedModels[modelIdx].telemetry;
       hasTelemetry = true;

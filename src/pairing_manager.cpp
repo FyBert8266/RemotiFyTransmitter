@@ -12,6 +12,7 @@
 
 #include <Arduino.h>
 #include <LittleFS.h>
+#include <stdlib.h>
 #include <esp_now.h>
 #include <lvgl.h>
 #include <stdio.h>
@@ -19,6 +20,7 @@
 #include "espnow_comm.h"
 #include "SerialInterface.h"
 #include "audio_module.h"
+#include "RemotiFyProtocol.h"
 
 #pragma region GLOBALS_AND_STATICS
 extern PairedModelInfo *pairedModels;
@@ -35,8 +37,11 @@ static char pendingModelName[MAX_NAME_LEN] = {0};
 static uint32_t pendingPairingNonce = 0;
 static bool pendingPairingAck = false;
 static lv_obj_t *popup_pairing_win = NULL;
+static lv_obj_t *popup_remotify_model_win = NULL;
 
 extern void refresh_models_list_ui(void);
+extern bool acceptPendingRemotifyModel(void);
+extern lv_obj_t *tabview;
 
 static void build_slot_config_filename(int slotIdx, char *outBuf, size_t outLen) {
   snprintf(outBuf, outLen, "/paired_cfg_%d.bin", slotIdx);
@@ -55,6 +60,216 @@ static bool ensure_littlefs_ready(void) {
   }
   SerialInterface::printError("[PAIRING][FS-ERR] LittleFS konnte nicht gemountet werden!");
   return false;
+}
+
+static void close_remotify_model_popup(void) {
+  if (popup_remotify_model_win &&
+      lv_obj_is_valid(popup_remotify_model_win)) {
+    lv_obj_delete(popup_remotify_model_win);
+  }
+  popup_remotify_model_win = NULL;
+}
+
+static void append_remotify_diff(char *buffer, size_t capacity,
+                                  size_t *used, const char *channel,
+                                  const char *parameter, const char *oldValue,
+                                  const char *newValue) {
+  char line[128];
+  const int written = snprintf(line, sizeof(line), "%s\\%s %s %s\n",
+                               channel, parameter, oldValue, newValue);
+  if (written <= 0) return;
+  const size_t lineLength = static_cast<size_t>(written);
+  if (buffer && capacity > *used) {
+    const size_t available = capacity - *used - 1U;
+    const size_t copyLength = lineLength < available ? lineLength : available;
+    memcpy(buffer + *used, line, copyLength);
+    buffer[*used + copyLength] = '\0';
+  }
+  *used += lineLength;
+}
+
+static size_t build_remotify_diff(
+    const remotify::ModelDefinition &newDefinition,
+    const remotify::ModelDefinition *oldDefinition, char *buffer,
+    size_t capacity) {
+  size_t used = 0;
+  if (buffer && capacity > 0) buffer[0] = '\0';
+  if (!oldDefinition) {
+    append_remotify_diff(buffer, capacity, &used, "MODELL", "Definition",
+                          "-", "neu");
+    for (const remotify::ChannelDefinition &channel : newDefinition.channels) {
+      if (!channel.active) continue;
+      char name[16];
+      char value[32];
+      snprintf(name, sizeof(name), "CH%02u", channel.channelId);
+      snprintf(value, sizeof(value), "role=%u,type=%u",
+               static_cast<unsigned>(channel.role),
+               static_cast<unsigned>(channel.type));
+      append_remotify_diff(buffer, capacity, &used, name, "Aktiv",
+                            "-", value);
+    }
+    return used;
+  }
+  if (strncmp(oldDefinition->modelName, newDefinition.modelName,
+              sizeof(newDefinition.modelName)) != 0) {
+    append_remotify_diff(buffer, capacity, &used, "MODELL", "modelName",
+                          oldDefinition->modelName,
+                          newDefinition.modelName);
+  }
+  for (uint8_t i = 0; i < remotify::kChannelCount; ++i) {
+    const remotify::ChannelDefinition &oldChannel =
+        oldDefinition->channels[i];
+    const remotify::ChannelDefinition &newChannel =
+        newDefinition.channels[i];
+    char channelName[12];
+    char oldValue[40];
+    char newValue[40];
+    snprintf(channelName, sizeof(channelName), "CH%02u",
+             newChannel.channelId);
+#define APPEND_NUMERIC_DIFF(field, label)                                      \
+    if (oldChannel.field != newChannel.field) {                               \
+      snprintf(oldValue, sizeof(oldValue), "%d",                              \
+               static_cast<int>(oldChannel.field));                           \
+      snprintf(newValue, sizeof(newValue), "%d",                              \
+               static_cast<int>(newChannel.field));                           \
+      append_remotify_diff(buffer, capacity, &used, channelName, label,        \
+                            oldValue, newValue);                               \
+    }
+    APPEND_NUMERIC_DIFF(active, "active")
+    APPEND_NUMERIC_DIFF(type, "type")
+    APPEND_NUMERIC_DIFF(role, "functionRole")
+    APPEND_NUMERIC_DIFF(failsafeMode, "failsafeType")
+    APPEND_NUMERIC_DIFF(constrainMin, "constrainMin")
+    APPEND_NUMERIC_DIFF(constrainMax, "constrainMax")
+    APPEND_NUMERIC_DIFF(centerOffset, "centerOffset")
+    APPEND_NUMERIC_DIFF(failsafeValue, "failsafeValue")
+    APPEND_NUMERIC_DIFF(otaLocked, "otaLocked")
+    APPEND_NUMERIC_DIFF(stateCount, "stateCount")
+#undef APPEND_NUMERIC_DIFF
+    for (uint8_t state = 0;
+         state < oldChannel.stateCount &&
+         state < newChannel.stateCount &&
+         state < 20U; ++state) {
+      if (strncmp(oldChannel.stateName[state],
+                  newChannel.stateName[state],
+                  sizeof(newChannel.stateName[state])) == 0) continue;
+      char parameter[20];
+      snprintf(parameter, sizeof(parameter), "state%u",
+               static_cast<unsigned>(state + 1U));
+      append_remotify_diff(buffer, capacity, &used, channelName,
+                            parameter, oldChannel.stateName[state],
+                            newChannel.stateName[state]);
+    }
+  }
+  if (used == 0) {
+    append_remotify_diff(buffer, capacity, &used, "MODELL", "Aenderung",
+                          "-", "keine");
+  }
+  return used;
+}
+
+static void remotify_model_accept_event_cb(lv_event_t *event) {
+  (void)event;
+  if (acceptPendingRemotifyModel()) close_remotify_model_popup();
+}
+
+static void remotify_model_profile_event_cb(lv_event_t *event) {
+  (void)event;
+  close_remotify_model_popup();
+  if (tabview && lv_obj_is_valid(tabview)) {
+    lv_tabview_set_active(tabview, 3, true);
+  }
+}
+
+static void remotify_model_cancel_event_cb(lv_event_t *event) {
+  (void)event;
+  close_remotify_model_popup();
+}
+
+void show_remotify_model_change_popup(
+    const remotify::ModelDefinition &newDefinition,
+    const remotify::ModelDefinition *oldDefinition,
+    bool compatible, bool initialDefinition) {
+  if (popup_remotify_model_win &&
+      lv_obj_is_valid(popup_remotify_model_win)) return;
+  popup_remotify_model_win = lv_obj_create(lv_screen_active());
+  lv_obj_set_size(popup_remotify_model_win, 430, 285);
+  lv_obj_center(popup_remotify_model_win);
+  lv_obj_set_style_radius(popup_remotify_model_win, 0, 0);
+  lv_obj_set_style_border_width(popup_remotify_model_win, 2, 0);
+  lv_obj_set_style_border_color(
+      popup_remotify_model_win,
+      lv_palette_main(compatible ? LV_PALETTE_ORANGE : LV_PALETTE_RED), 0);
+  lv_obj_set_style_bg_color(popup_remotify_model_win,
+                            lv_color_hex(0x161616), 0);
+  lv_obj_set_flex_flow(popup_remotify_model_win, LV_FLEX_FLOW_COLUMN);
+  lv_obj_set_style_pad_all(popup_remotify_model_win, 8, 0);
+
+  lv_obj_t *header = lv_label_create(popup_remotify_model_win);
+  lv_label_set_text(header, initialDefinition
+                                ? "NEUE MODELLDEFINITION"
+                                : "MODELLDEFINITION GEAENDERT");
+  lv_obj_set_style_text_color(header,
+                              lv_palette_main(LV_PALETTE_ORANGE), 0);
+
+  lv_obj_t *diff = lv_obj_create(popup_remotify_model_win);
+  lv_obj_set_width(diff, 405);
+  lv_obj_set_flex_grow(diff, 1);
+  lv_obj_set_scroll_dir(diff, LV_DIR_VER);
+  lv_obj_set_style_pad_all(diff, 4, 0);
+  lv_obj_set_style_border_width(diff, 1, 0);
+  const size_t diffLength =
+      build_remotify_diff(newDefinition, oldDefinition, NULL, 0);
+  char *diffBuffer = static_cast<char *>(malloc(diffLength + 1U));
+  lv_obj_t *diffText = lv_label_create(diff);
+  if (diffBuffer) {
+    build_remotify_diff(newDefinition, oldDefinition, diffBuffer,
+                        diffLength + 1U);
+    lv_label_set_text(diffText, diffBuffer);
+    free(diffBuffer);
+  } else {
+    lv_label_set_text(
+        diffText,
+        "Aenderungsliste nicht verfuegbar. Modell bleibt im Failsafe.");
+    compatible = false;
+  }
+  lv_label_set_long_mode(diffText, LV_LABEL_LONG_MODE_WRAP);
+  lv_obj_set_width(diffText, 390);
+
+  lv_obj_t *buttons = lv_obj_create(popup_remotify_model_win);
+  lv_obj_set_size(buttons, 405, 38);
+  lv_obj_set_flex_flow(buttons, LV_FLEX_FLOW_ROW);
+  lv_obj_set_flex_align(buttons, LV_FLEX_ALIGN_SPACE_EVENLY,
+                        LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+  lv_obj_set_style_pad_all(buttons, 0, 0);
+  lv_obj_set_style_border_width(buttons, 0, 0);
+  lv_obj_set_style_bg_opa(buttons, LV_OPA_TRANSP, 0);
+  lv_obj_set_scrollable(buttons, false);
+
+  if (compatible) {
+    lv_obj_t *accept = lv_button_create(buttons);
+    lv_obj_set_size(accept, 190, 34);
+    lv_obj_add_event_cb(accept, remotify_model_accept_event_cb,
+                        LV_EVENT_CLICKED, NULL);
+    lv_obj_t *acceptLabel = lv_label_create(accept);
+    lv_label_set_text(acceptLabel, "Bestaetigen & verbinden");
+    lv_obj_center(acceptLabel);
+  } else {
+    lv_obj_t *profile = lv_button_create(buttons);
+    lv_obj_set_size(profile, 190, 34);
+    lv_obj_add_event_cb(profile, remotify_model_profile_event_cb,
+                        LV_EVENT_CLICKED, NULL);
+    lv_obj_t *profileLabel = lv_label_create(profile);
+    lv_label_set_text(profileLabel, "Profil bearbeiten");
+    lv_obj_center(profileLabel);
+  }
+  lv_obj_t *cancel = lv_button_create(buttons);
+  lv_obj_set_size(cancel, 130, 34);
+  lv_obj_add_event_cb(cancel, remotify_model_cancel_event_cb,
+                      LV_EVENT_CLICKED, NULL);
+  lv_obj_t *cancelLabel = lv_label_create(cancel);
+  lv_label_set_text(cancelLabel, "Abbrechen");
+  lv_obj_center(cancelLabel);
 }
 #pragma endregion
 
@@ -154,24 +369,35 @@ static void btn_confirm_pair_cb(lv_event_t *e) {
     esp_now_add_peer(&peerInfo);
 
     save_paired_models_to_fs();
-    PairingMessage pMsg;
-    memset(&pMsg, 0, sizeof(PairingMessage));
-    pMsg.packetType = MSG_TYPE_PAIRING;
-    pMsg.action = PAIRING_ACTION_CONFIRM;
-    pMsg.protocolVersion = PAIRING_PROTOCOL_VERSION;
-    pMsg.nonce = pendingPairingNonce;
-    memcpy(pMsg.receiverMAC, pendingMac, 6);
-    strncpy(pMsg.modelName, pairedModels[targetSlot].modelName, MAX_NAME_LEN - 1);
-    pMsg.modelName[MAX_NAME_LEN - 1] = '\0';
+    remotify::PairingControl pairing = {};
+    pairing.action = static_cast<uint8_t>(remotify::PairingAction::Confirm);
+    memcpy(pairing.targetMac, pendingMac, sizeof(pairing.targetMac));
+    pairing.nonce = pendingPairingNonce;
+    strncpy(pairing.modelName, pairedModels[targetSlot].modelName,
+            sizeof(pairing.modelName) - 1);
+    const size_t senderNameLen = strnlen(
+        sysCalibration.senderName, sizeof(sysCalibration.senderName) - 1);
+    const char *sName = senderNameLen > 0
+                            ? sysCalibration.senderName : "RemotiFySender";
+    strncpy(pairing.senderName, sName, sizeof(pairing.senderName) - 1);
 
-    size_t senderNameLen = strnlen(sysCalibration.senderName, sizeof(sysCalibration.senderName) - 1);
-    const char *sName = (senderNameLen > 0) ? sysCalibration.senderName : "RemotiFySender";
-    strncpy(pMsg.senderName, sName, sizeof(pMsg.senderName) - 1);
-    pMsg.senderName[sizeof(pMsg.senderName) - 1] = '\0';
-
+    uint8_t pairingFrame[remotify::kFrameHeaderSize + 43 +
+                         remotify::kFrameCrcSize];
+    size_t pairingFrameSize = 0;
     pendingPairingAck = true;
-    esp_now_send(pendingMac, (uint8_t *)&pMsg, sizeof(PairingMessage));
-    request_model_config_from_peer(pendingMac);
+    if (!remotify::encodePairingControl(
+            pairingFrame, sizeof(pairingFrame), &pairingFrameSize,
+            static_cast<uint8_t>(remotify::MessageType::Hello),
+            pendingPairingNonce, pairing)) {
+      pendingPairingAck = false;
+      SerialInterface::printError("[PAIRING] Konnte Bestaetigungsrahmen nicht kodieren.");
+      close_pairing_popup();
+      return;
+    }
+    if (esp_now_send(pendingMac, pairingFrame, pairingFrameSize) != ESP_OK) {
+      pendingPairingAck = false;
+      SerialInterface::printError("[PAIRING] Bestaetigungsrahmen konnte nicht gesendet werden.");
+    }
 
     close_pairing_popup();
     refresh_models_list_ui();
