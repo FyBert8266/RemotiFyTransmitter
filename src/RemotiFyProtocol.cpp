@@ -176,6 +176,8 @@ bool encodeModelDefinition(uint8_t *data, size_t capacity, size_t *written,
   offset += 4;
   putU32le(data + offset, definition.fingerprint);
   offset += 4;
+  putU16le(data + offset, definition.modelLockedFields);
+  offset += 2;
   data[offset++] = definition.modelDefinitionLocked;
   memcpy(data + offset, definition.ownerMac, kMacSize);
   offset += kMacSize;
@@ -202,7 +204,8 @@ bool encodeModelDefinition(uint8_t *data, size_t capacity, size_t *written,
     data[offset++] = static_cast<uint8_t>(channel.failsafeMode);
     putU16le(data + offset, channel.failsafeValue);
     offset += 2;
-    data[offset++] = channel.otaLocked;
+    putU16le(data + offset, channel.otaLockedFields);
+    offset += 2;
     data[offset++] = channel.stateCount;
     for (uint8_t state = 0; state < channel.stateCount; ++state) {
       memcpy(data + offset, channel.stateName[state], kStateNameSize);
@@ -230,6 +233,8 @@ bool decodeModelDefinition(const uint8_t *data, size_t length,
   offset += 4;
   definition->fingerprint = getU32le(data + offset);
   offset += 4;
+  definition->modelLockedFields = getU16le(data + offset);
+  offset += 2;
   definition->modelDefinitionLocked = data[offset++];
   memcpy(definition->ownerMac, data + offset, kMacSize);
   offset += kMacSize;
@@ -253,7 +258,8 @@ bool decodeModelDefinition(const uint8_t *data, size_t length,
     channel.failsafeMode = static_cast<FailsafeMode>(data[offset++]);
     channel.failsafeValue = getU16le(data + offset);
     offset += 2;
-    channel.otaLocked = data[offset++];
+    channel.otaLockedFields = getU16le(data + offset);
+    offset += 2;
     channel.stateCount = data[offset++];
     if (channel.stateCount > 20U ||
         length - offset < channel.stateCount * kStateNameSize) {
@@ -348,6 +354,180 @@ bool decodeModelChunk(const uint8_t *frame, size_t frameSize,
   if (session) *session = header.session;
   if (transaction) *transaction = header.transaction;
   *chunk = decoded;
+  return true;
+}
+
+bool encodeModelPatch(uint8_t *frame, size_t frameCapacity,
+                      size_t *frameSize, uint32_t session,
+                      uint32_t sequence, uint32_t transaction,
+                      const ModelPatch &patch) {
+  if (!frame || patch.channelId > kChannelCount ||
+      patch.valueLength == 0 || patch.valueLength > sizeof(patch.value) ||
+      patch.fieldId > static_cast<uint8_t>(ModelField::StateName) ||
+      (patch.fieldId == static_cast<uint8_t>(ModelField::ModelName)
+           ? patch.channelId != 0
+           : patch.channelId == 0)) {
+    return false;
+  }
+  uint8_t payload[14 + sizeof(patch.value)] = {0};
+  memcpy(payload, patch.modelMac, kMacSize);
+  putU32le(payload + 6, patch.baseRevision);
+  payload[10] = patch.channelId;
+  payload[11] = patch.fieldId;
+  payload[12] = patch.elementIndex;
+  payload[13] = patch.valueLength;
+  memcpy(payload + 14, patch.value, patch.valueLength);
+  return encodeHeader(frame, frameCapacity, frameSize,
+                      static_cast<uint8_t>(MessageType::ModelPatch),
+                      static_cast<uint16_t>(14U + patch.valueLength), session,
+                      sequence, transaction, payload);
+}
+
+bool decodeModelPatch(const uint8_t *frame, size_t frameSize,
+                      ModelPatch *patch, uint32_t *session,
+                      uint32_t *sequence, uint32_t *transaction) {
+  if (!patch) return false;
+  FrameHeader header = {};
+  const uint8_t *payload = nullptr;
+  if (!decodeHeader(frame, frameSize, &header, &payload) ||
+      header.type != static_cast<uint8_t>(MessageType::ModelPatch) ||
+      header.payloadLength < 15U || !payload) {
+    return false;
+  }
+  ModelPatch decoded = {};
+  memcpy(decoded.modelMac, payload, kMacSize);
+  decoded.baseRevision = getU32le(payload + 6);
+  decoded.channelId = payload[10];
+  decoded.fieldId = payload[11];
+  decoded.elementIndex = payload[12];
+  decoded.valueLength = payload[13];
+  if (decoded.valueLength == 0 ||
+      decoded.valueLength > sizeof(decoded.value) ||
+      header.payloadLength != 14U + decoded.valueLength ||
+      decoded.channelId > kChannelCount ||
+      decoded.fieldId > static_cast<uint8_t>(ModelField::StateName) ||
+      (decoded.fieldId == static_cast<uint8_t>(ModelField::ModelName)
+           ? decoded.channelId != 0
+           : decoded.channelId == 0)) {
+    return false;
+  }
+  memcpy(decoded.value, payload + 14, decoded.valueLength);
+  if (session) *session = header.session;
+  if (sequence) *sequence = header.sequence;
+  if (transaction) *transaction = header.transaction;
+  *patch = decoded;
+  return true;
+}
+
+bool encodeAccessRequest(uint8_t *frame, size_t frameCapacity,
+                         size_t *frameSize, uint8_t messageType,
+                         uint32_t session, uint32_t sequence,
+                         uint32_t transaction, const AccessRequest &request) {
+  if (!frame ||
+      (messageType != static_cast<uint8_t>(MessageType::ModelLock) &&
+       messageType != static_cast<uint8_t>(MessageType::ModelReserve)) ||
+      (request.action != static_cast<uint8_t>(AccessAction::Acquire) &&
+       request.action != static_cast<uint8_t>(AccessAction::Release))) {
+    return false;
+  }
+  uint8_t payload[7];
+  memcpy(payload, request.modelMac, kMacSize);
+  payload[6] = request.action;
+  return encodeHeader(frame, frameCapacity, frameSize, messageType,
+                      sizeof(payload), session, sequence, transaction,
+                      payload);
+}
+
+bool decodeAccessRequest(const uint8_t *frame, size_t frameSize,
+                         uint8_t expectedMessageType, AccessRequest *request,
+                         uint32_t *session, uint32_t *sequence,
+                         uint32_t *transaction) {
+  if (!request ||
+      (expectedMessageType != static_cast<uint8_t>(MessageType::ModelLock) &&
+       expectedMessageType != static_cast<uint8_t>(MessageType::ModelReserve))) {
+    return false;
+  }
+  FrameHeader header = {};
+  const uint8_t *payload = nullptr;
+  if (!decodeHeader(frame, frameSize, &header, &payload) ||
+      header.type != expectedMessageType || header.payloadLength != 7U ||
+      !payload ||
+      (payload[6] != static_cast<uint8_t>(AccessAction::Acquire) &&
+       payload[6] != static_cast<uint8_t>(AccessAction::Release))) {
+    return false;
+  }
+  memcpy(request->modelMac, payload, kMacSize);
+  request->action = payload[6];
+  if (session) *session = header.session;
+  if (sequence) *sequence = header.sequence;
+  if (transaction) *transaction = header.transaction;
+  return true;
+}
+
+bool encodeOperationStatus(uint8_t *frame, size_t frameCapacity,
+                           size_t *frameSize, uint32_t session,
+                           uint32_t sequence, uint32_t transaction,
+                           const OperationStatus &status) {
+  uint8_t responseType = 0;
+  if (status.requestType == static_cast<uint8_t>(MessageType::ModelPatch)) {
+    responseType = static_cast<uint8_t>(MessageType::ModelPatchStatus);
+  } else if (status.requestType ==
+             static_cast<uint8_t>(MessageType::ModelLock)) {
+    responseType = static_cast<uint8_t>(MessageType::ModelLockStatus);
+  } else if (status.requestType ==
+             static_cast<uint8_t>(MessageType::ModelReserve)) {
+    responseType = static_cast<uint8_t>(MessageType::ModelReserveStatus);
+  } else {
+    return false;
+  }
+  uint8_t payload[22];
+  memcpy(payload, status.modelMac, kMacSize);
+  payload[6] = status.requestType;
+  payload[7] = static_cast<uint8_t>(status.result);
+  putU32le(payload + 8, status.revision);
+  putU32le(payload + 12, status.fingerprint);
+  memcpy(payload + 16, status.ownerMac, kMacSize);
+  return encodeHeader(frame, frameCapacity, frameSize, responseType,
+                      sizeof(payload), session, sequence, transaction,
+                      payload);
+}
+
+bool decodeOperationStatus(const uint8_t *frame, size_t frameSize,
+                           uint8_t expectedMessageType,
+                           OperationStatus *status, uint32_t *session,
+                           uint32_t *sequence, uint32_t *transaction) {
+  if (!status) return false;
+  FrameHeader header = {};
+  const uint8_t *payload = nullptr;
+  if (!decodeHeader(frame, frameSize, &header, &payload) ||
+      header.type != expectedMessageType || header.payloadLength != 22U ||
+      !payload) {
+    return false;
+  }
+  const uint8_t requestType = payload[6];
+  const bool matchingType =
+      (requestType == static_cast<uint8_t>(MessageType::ModelPatch) &&
+       expectedMessageType ==
+           static_cast<uint8_t>(MessageType::ModelPatchStatus)) ||
+      (requestType == static_cast<uint8_t>(MessageType::ModelLock) &&
+       expectedMessageType ==
+           static_cast<uint8_t>(MessageType::ModelLockStatus)) ||
+      (requestType == static_cast<uint8_t>(MessageType::ModelReserve) &&
+       expectedMessageType ==
+           static_cast<uint8_t>(MessageType::ModelReserveStatus));
+  if (!matchingType ||
+      payload[7] > static_cast<uint8_t>(OperationResult::SendFailure)) {
+    return false;
+  }
+  memcpy(status->modelMac, payload, kMacSize);
+  status->requestType = requestType;
+  status->result = static_cast<OperationResult>(payload[7]);
+  status->revision = getU32le(payload + 8);
+  status->fingerprint = getU32le(payload + 12);
+  memcpy(status->ownerMac, payload + 16, kMacSize);
+  if (session) *session = header.session;
+  if (sequence) *sequence = header.sequence;
+  if (transaction) *transaction = header.transaction;
   return true;
 }
 

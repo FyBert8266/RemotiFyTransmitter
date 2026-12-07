@@ -793,7 +793,7 @@ static void gear_mode_option_event_cb(lv_event_t *e) {
   if (!selectedMode || !lbl_gear_mode) return;
 
   portENTER_CRITICAL(&gearModeMux);
-  drivingGearboxMode = *selectedMode == 3U ? 1U : 0U;
+  drivingGearboxMode = *selectedMode == 3U ? 3U : 0U;
   drivingForwardGearLimit =
       *selectedMode == 1U ? 2U : (*selectedMode == 2U ? 4U : 0U);
   portEXIT_CRITICAL(&gearModeMux);

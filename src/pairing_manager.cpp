@@ -40,7 +40,6 @@ static lv_obj_t *popup_pairing_win = NULL;
 static lv_obj_t *popup_remotify_model_win = NULL;
 
 extern void refresh_models_list_ui(void);
-extern bool acceptPendingRemotifyModel(void);
 extern lv_obj_t *tabview;
 
 static void build_slot_config_filename(int slotIdx, char *outBuf, size_t outLen) {
@@ -116,6 +115,16 @@ static size_t build_remotify_diff(
                           oldDefinition->modelName,
                           newDefinition.modelName);
   }
+  if (oldDefinition->modelLockedFields != newDefinition.modelLockedFields) {
+    char oldMask[12];
+    char newMask[12];
+    snprintf(oldMask, sizeof(oldMask), "%u",
+             static_cast<unsigned>(oldDefinition->modelLockedFields));
+    snprintf(newMask, sizeof(newMask), "%u",
+             static_cast<unsigned>(newDefinition.modelLockedFields));
+    append_remotify_diff(buffer, capacity, &used, "MODELL",
+                          "otaLockedFields", oldMask, newMask);
+  }
   for (uint8_t i = 0; i < remotify::kChannelCount; ++i) {
     const remotify::ChannelDefinition &oldChannel =
         oldDefinition->channels[i];
@@ -143,22 +152,26 @@ static size_t build_remotify_diff(
     APPEND_NUMERIC_DIFF(constrainMax, "constrainMax")
     APPEND_NUMERIC_DIFF(centerOffset, "centerOffset")
     APPEND_NUMERIC_DIFF(failsafeValue, "failsafeValue")
-    APPEND_NUMERIC_DIFF(otaLocked, "otaLocked")
+    APPEND_NUMERIC_DIFF(otaLockedFields, "otaLockedFields")
     APPEND_NUMERIC_DIFF(stateCount, "stateCount")
 #undef APPEND_NUMERIC_DIFF
     for (uint8_t state = 0;
-         state < oldChannel.stateCount &&
-         state < newChannel.stateCount &&
-         state < 20U; ++state) {
-      if (strncmp(oldChannel.stateName[state],
+         state < oldChannel.stateCount || state < newChannel.stateCount;
+         ++state) {
+      if (state >= 20U) break;
+      const bool oldExists = state < oldChannel.stateCount;
+      const bool newExists = state < newChannel.stateCount;
+      if (oldExists && newExists &&
+          strncmp(oldChannel.stateName[state],
                   newChannel.stateName[state],
                   sizeof(newChannel.stateName[state])) == 0) continue;
       char parameter[20];
       snprintf(parameter, sizeof(parameter), "state%u",
                static_cast<unsigned>(state + 1U));
       append_remotify_diff(buffer, capacity, &used, channelName,
-                            parameter, oldChannel.stateName[state],
-                            newChannel.stateName[state]);
+                            parameter,
+                            oldExists ? oldChannel.stateName[state] : "-",
+                            newExists ? newChannel.stateName[state] : "-");
     }
   }
   if (used == 0) {

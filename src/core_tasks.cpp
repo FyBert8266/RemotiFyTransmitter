@@ -441,6 +441,19 @@ static void core0_realtime_task(void *pvParameters) {
         }
 
         uint16_t pwm = calculateProcessedChannelValue(localConfigCopy, i, raw_pwm);
+        int16_t modelMin = 0;
+        int16_t modelMax = 0;
+        int16_t centerOffset = 0;
+        if (getRemotifyChannelOutputConfig(
+                static_cast<uint8_t>(i), &modelMin, &modelMax,
+                &centerOffset)) {
+          int32_t constrainedPwm = static_cast<int32_t>(pwm) + centerOffset;
+          const int32_t minimumPwm = 1500 + modelMin;
+          const int32_t maximumPwm = 1500 + modelMax;
+          if (constrainedPwm < minimumPwm) constrainedPwm = minimumPwm;
+          if (constrainedPwm > maximumPwm) constrainedPwm = maximumPwm;
+          pwm = static_cast<uint16_t>(constrainedPwm);
+        }
         if (pwm < 1000) pwm = 1000;
         if (pwm > 2000) pwm = 2000;
         liveData.channelPwm[i] = pwm;
@@ -457,6 +470,13 @@ static void core0_realtime_task(void *pvParameters) {
               rotary_limit_reached[encoder_index]
                   ? AUDIO_EVENT_ENCODER_LIMIT : AUDIO_EVENT_ENCODER,
               delta > 0);
+        }
+      }
+
+      if (!remotifyControlReady) {
+        for (uint8_t channel = 0;
+             channel < remotify::kChannelCount; ++channel) {
+          liveData.channelPwm[channel] = 1500;
         }
       }
 
@@ -479,8 +499,7 @@ static void core0_realtime_task(void *pvParameters) {
         uint8_t frame[96];
         size_t frameSize = 0;
         const uint32_t session = getRemotifySession();
-        if (!activeRemotifyModelValid || !remotifyControlReady ||
-            session == 0) {
+        if (!activeRemotifyModelValid || session == 0) {
           record_live_control_send_result(ESP_ERR_INVALID_STATE);
         } else if (!remotify::encodeLiveControl(
                        frame, sizeof(frame), &frameSize, session,

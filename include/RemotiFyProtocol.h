@@ -6,7 +6,7 @@
 namespace remotify {
 
 static constexpr uint32_t kMagic = 0x46544D52U; // "RMTF" little-endian on the wire
-static constexpr uint8_t kVersion = 1;
+static constexpr uint8_t kVersion = 2;
 static constexpr size_t kMacSize = 6;
 static constexpr size_t kChannelCount = 24;
 static constexpr size_t kFrameHeaderSize = 24;
@@ -15,8 +15,8 @@ static constexpr size_t kChunkPayloadSize = 200;
 static constexpr uint32_t kLiveTimeoutMs = 500;
 static constexpr uint32_t kAckTimeoutMs = 500;
 static constexpr uint8_t kRetryCount = 3;
-static constexpr size_t kModelMetadataSize = 60;
-static constexpr size_t kChannelDefinitionHeaderSize = 15;
+static constexpr size_t kModelMetadataSize = 62;
+static constexpr size_t kChannelDefinitionHeaderSize = 16;
 static constexpr size_t kStateNameSize = 16;
 static constexpr size_t kMaximumModelSize =
     kModelMetadataSize + kChannelCount *
@@ -33,6 +33,7 @@ enum class MessageType : uint8_t {
   ModelBegin = 0x13,
   ModelChunk = 0x14,
   ModelCommit = 0x15,
+  ModelPatchStatus = 0x16,
   ControlAccept = 0x20,
   ControlReady = 0x21,
   LiveControl = 0x30,
@@ -52,6 +53,23 @@ enum class PairingAction : uint8_t {
   Discover = 1,
   Confirm = 2,
   Accepted = 3,
+};
+
+enum class AccessAction : uint8_t {
+  Acquire = 1,
+  Release = 2,
+};
+
+enum class OperationResult : uint8_t {
+  Accepted = 0,
+  StaleRevision = 1,
+  Locked = 2,
+  Invalid = 3,
+  Unauthorized = 4,
+  Busy = 5,
+  StorageFailure = 6,
+  Timeout = 7,
+  SendFailure = 8,
 };
 
 struct PairingControl {
@@ -101,6 +119,30 @@ struct ModelChunk {
   uint32_t totalCrc;
   uint8_t dataLength;
   uint8_t data[kChunkPayloadSize];
+};
+
+struct ModelPatch {
+  uint8_t modelMac[kMacSize];
+  uint32_t baseRevision;
+  uint8_t channelId;
+  uint8_t fieldId;
+  uint8_t elementIndex;
+  uint8_t valueLength;
+  uint8_t value[32];
+};
+
+struct AccessRequest {
+  uint8_t modelMac[kMacSize];
+  uint8_t action;
+};
+
+struct OperationStatus {
+  uint8_t modelMac[kMacSize];
+  uint8_t requestType;
+  OperationResult result;
+  uint32_t revision;
+  uint32_t fingerprint;
+  uint8_t ownerMac[kMacSize];
 };
 
 struct ControlAcceptance {
@@ -162,6 +204,29 @@ bool encodeModelChunk(uint8_t *frame, size_t frameCapacity, size_t *frameSize,
 bool decodeModelChunk(const uint8_t *frame, size_t frameSize,
                       ModelChunk *chunk, uint32_t *session,
                       uint32_t *transaction);
+bool encodeModelPatch(uint8_t *frame, size_t frameCapacity,
+                      size_t *frameSize, uint32_t session,
+                      uint32_t sequence, uint32_t transaction,
+                      const ModelPatch &patch);
+bool decodeModelPatch(const uint8_t *frame, size_t frameSize,
+                      ModelPatch *patch, uint32_t *session,
+                      uint32_t *sequence, uint32_t *transaction);
+bool encodeAccessRequest(uint8_t *frame, size_t frameCapacity,
+                         size_t *frameSize, uint8_t messageType,
+                         uint32_t session, uint32_t sequence,
+                         uint32_t transaction, const AccessRequest &request);
+bool decodeAccessRequest(const uint8_t *frame, size_t frameSize,
+                         uint8_t expectedMessageType, AccessRequest *request,
+                         uint32_t *session, uint32_t *sequence,
+                         uint32_t *transaction);
+bool encodeOperationStatus(uint8_t *frame, size_t frameCapacity,
+                           size_t *frameSize, uint32_t session,
+                           uint32_t sequence, uint32_t transaction,
+                           const OperationStatus &status);
+bool decodeOperationStatus(const uint8_t *frame, size_t frameSize,
+                           uint8_t expectedMessageType,
+                           OperationStatus *status, uint32_t *session,
+                           uint32_t *sequence, uint32_t *transaction);
 bool encodeControlAcceptance(uint8_t *frame, size_t frameCapacity,
                              size_t *frameSize, uint32_t session,
                              uint32_t sequence,

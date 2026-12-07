@@ -30,6 +30,7 @@
 #include "SerialInterface.h"
 #include "pairing_manager.h"
 #include "core_tasks.h"
+#include "RemotiFyStorage.h"
 
 #pragma region MODEL_PAGE_GLOBALS
 // Globale UI-Referenzen und Statusvariablen fuer das Modell
@@ -260,7 +261,7 @@ void save_paired_model_config_by_index(int idx) {
   save_paired_models_to_fs();
   paired_config_dirty[idx] = false;
   if (get_connected_paired_model_index() == idx) {
-    acceptPendingRemotifyModel();
+    acceptPendingRemotifyModel(true);
   }
   if (idx == (int)activeModelIndex) {
     lastSavedConfig = currentConfig;
@@ -774,7 +775,21 @@ static void perform_local_save(void) {
     lastSavedConfig = currentConfig;
     is_config_changed = false;
     check_config_changes();
-    mark_paired_model_config_dirty(conn_idx, true);
+    if (activeRemotifyModelValid &&
+        !remotifyControlReady &&
+        conn_idx == activeModelIndex) {
+      saveConfigToFlash(currentConfig);
+      save_paired_models_to_fs();
+      paired_config_dirty[conn_idx] = false;
+      if (!acceptPendingRemotifyModel(true)) {
+        SerialInterface::printError(
+            "[REMOTIFY] Senderprofil gespeichert, bleibt aber inkompatibel; Failsafe bleibt aktiv.");
+      }
+      refresh_models_tab_star_indicator();
+      refresh_models_list_ui();
+    } else {
+      mark_paired_model_config_dirty(conn_idx, true);
+    }
   if (SerialInterface::isModuleEnabled(SerialInterface::Module::Models)) {
     SerialInterface::printDebug(SerialInterface::Module::Models, "[DEBUG] 'lokal speichern' bei aktiver Verbindung: pairedModels[%d].config direkt aktualisiert.\n", conn_idx);
   }
@@ -1506,10 +1521,91 @@ void build_channel_list_page(void) {
   lv_obj_set_style_pad_row(list, 4, 0);
   lv_obj_set_scrollable(list, true);
   lv_obj_set_scrollbar_mode(list, LV_SCROLLBAR_MODE_AUTO);
+  remotify::ModelDefinition *previousModel =
+      static_cast<remotify::ModelDefinition *>(
+          malloc(sizeof(remotify::ModelDefinition)));
+  const bool havePreviousModel =
+      previousModel && activeRemotifyModelValid && activeRemotifyModel &&
+      remotify::loadStoredModelDefinition(activeRemotifyModel->modelMac,
+                                           previousModel);
   for (intptr_t i = 0; i < (intptr_t)currentConfig.channelCount; i++) {
-    char buf[40];
-    snprintf(buf, sizeof(buf), "CH %d: %s [%s]", (int)(i + 1), currentConfig.channels[i].name,
-             currentConfig.channels[i].type == TYPE_ANALOG ? "Analog" : "Digital");
+    char buf[128];
+    char changedFields[64] = "";
+    bool profileMismatch = false;
+    if (activeRemotifyModelValid && activeRemotifyModel &&
+        i < static_cast<intptr_t>(remotify::kChannelCount)) {
+      const remotify::ChannelDefinition &modelChannel =
+          activeRemotifyModel->channels[i];
+      profileMismatch = modelChannel.active &&
+          currentConfig.channels[i].type !=
+              static_cast<uint8_t>(modelChannel.type);
+      if (havePreviousModel) {
+        const remotify::ChannelDefinition &oldChannel =
+            previousModel->channels[i];
+        if (oldChannel.active != modelChannel.active)
+          strncat(changedFields, "active,", sizeof(changedFields) -
+                                             strlen(changedFields) - 1U);
+        if (oldChannel.role != modelChannel.role)
+          strncat(changedFields, "role,", sizeof(changedFields) -
+                                           strlen(changedFields) - 1U);
+        if (oldChannel.type != modelChannel.type)
+          strncat(changedFields, "type,", sizeof(changedFields) -
+                                           strlen(changedFields) - 1U);
+        if (oldChannel.constrainMin != modelChannel.constrainMin)
+          strncat(changedFields, "min,", sizeof(changedFields) -
+                                          strlen(changedFields) - 1U);
+        if (oldChannel.constrainMax != modelChannel.constrainMax)
+          strncat(changedFields, "max,", sizeof(changedFields) -
+                                          strlen(changedFields) - 1U);
+        if (oldChannel.centerOffset != modelChannel.centerOffset)
+          strncat(changedFields, "center,", sizeof(changedFields) -
+                                             strlen(changedFields) - 1U);
+        if (oldChannel.failsafeMode != modelChannel.failsafeMode ||
+            oldChannel.failsafeValue != modelChannel.failsafeValue)
+          strncat(changedFields, "failsafe,", sizeof(changedFields) -
+                                                 strlen(changedFields) - 1U);
+        if (oldChannel.stateCount != modelChannel.stateCount)
+          strncat(changedFields, "states,", sizeof(changedFields) -
+                                               strlen(changedFields) - 1U);
+        bool stateNamesChanged = false;
+        const uint8_t comparedStateCount =
+            oldChannel.stateCount > modelChannel.stateCount
+                ? oldChannel.stateCount : modelChannel.stateCount;
+        for (uint8_t state = 0; state < comparedStateCount; ++state) {
+          if (state >= 20U ||
+              strncmp(oldChannel.stateName[state],
+                      modelChannel.stateName[state],
+                      sizeof(modelChannel.stateName[state])) != 0) {
+            stateNamesChanged = true;
+            break;
+          }
+        }
+        if (stateNamesChanged)
+          strncat(changedFields, "stateNames,", sizeof(changedFields) -
+                                                   strlen(changedFields) - 1U);
+        if (oldChannel.otaLockedFields != modelChannel.otaLockedFields)
+          strncat(changedFields, "locks,", sizeof(changedFields) -
+                                           strlen(changedFields) - 1U);
+      }
+    }
+    const char *profileMarker =
+        profileMismatch ? " [PROFIL ABWEICHEND]" : "";
+    snprintf(buf, sizeof(buf), "CH %d: %s [%s]%s%s%s", (int)(i + 1),
+             currentConfig.channels[i].name,
+             currentConfig.channels[i].type == TYPE_ANALOG
+                 ? "Analog"
+                 : (currentConfig.channels[i].type == TYPE_DIGITAL
+                        ? "Digital" : "MultiState"),
+             profileMarker,
+             changedFields[0] != '\0' ? " [Modell: " : "",
+             changedFields);
+    if (changedFields[0] != '\0') {
+      size_t used = strlen(buf);
+      if (used + 1U < sizeof(buf)) {
+        buf[used] = ']';
+        buf[used + 1U] = '\0';
+      }
+    }
     lv_obj_t *row = lv_obj_create(list);
     lv_obj_set_size(row, LV_PCT(100), 36);
     lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
@@ -1517,7 +1613,16 @@ void build_channel_list_page(void) {
     lv_obj_set_style_pad_all(row, 0, 0);
     lv_obj_set_style_pad_column(row, 3, 0);
     lv_obj_set_style_border_width(row, 0, 0);
-    lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
+    if (profileMismatch) {
+      lv_obj_set_style_bg_color(row, lv_palette_darken(LV_PALETTE_RED, 3), 0);
+      lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
+    } else if (changedFields[0] != '\0') {
+      lv_obj_set_style_bg_color(
+          row, lv_palette_darken(LV_PALETTE_ORANGE, 3), 0);
+      lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
+    } else {
+      lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
+    }
     lv_obj_set_scrollable(row, false);
 
     lv_obj_t *btn = lv_button_create(row);
@@ -1547,6 +1652,24 @@ void build_channel_list_page(void) {
     lv_label_set_text(lbl_down, LV_SYMBOL_DOWN);
     lv_obj_center(lbl_down);
   }
+  if (activeRemotifyModelValid && activeRemotifyModel &&
+      currentConfig.channelCount < remotify::kChannelCount) {
+    for (uint8_t i = static_cast<uint8_t>(currentConfig.channelCount);
+         i < remotify::kChannelCount; ++i) {
+      const remotify::ChannelDefinition &channel =
+          activeRemotifyModel->channels[i];
+      if (!channel.active) continue;
+      lv_obj_t *missing = lv_label_create(list);
+      char warning[64];
+      snprintf(warning, sizeof(warning),
+               "CH %02u fehlt im Senderprofil - neuen Kanal anlegen",
+               static_cast<unsigned>(channel.channelId));
+      lv_label_set_text(missing, warning);
+      lv_obj_set_style_text_color(missing,
+                                  lv_palette_main(LV_PALETTE_RED), 0);
+    }
+  }
+  free(previousModel);
   check_config_changes();
 
   if (SerialInterface::isModuleEnabled(SerialInterface::Module::Models)) {

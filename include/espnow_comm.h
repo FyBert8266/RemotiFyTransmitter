@@ -108,10 +108,19 @@ void request_model_config_from_peer(const uint8_t *peer_mac);
 void process_pending_received_config(void);
 bool requestRemotifyModelFromPeer(const uint8_t *peerMac);
 void process_pending_remotify_model(void);
-bool acceptPendingRemotifyModel(void);
+bool acceptPendingRemotifyModel(bool profileSaved = false);
+bool sendRemotifyModelPatch(const remotify::ModelPatch &patch);
+bool sendRemotifyModelAccess(bool reservation,
+                             remotify::AccessAction action);
+bool isRemotifyOperationPending(void);
+remotify::OperationResult getLastRemotifyOperationResult(void);
 uint32_t getRemotifyModelRevision(void);
 uint32_t getRemotifySession(void);
 uint32_t getRemotifyActiveMask(void);
+bool getRemotifyChannelOutputConfig(uint8_t channelIndex,
+                                    int16_t *constrainMin,
+                                    int16_t *constrainMax,
+                                    int16_t *centerOffset);
 
 void update_async_model_config_sender(void);
 

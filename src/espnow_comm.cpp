@@ -27,9 +27,11 @@
 #include "audio_module.h"
 #include "pairing_manager.h"
 #include "model_page.h"
+#include "models_page.h"
 #include "RemotiFyProtocol.h"
 #include "RemotiFyModel.h"
 #include "RemotiFyStorage.h"
+#include "core_tasks.h"
 
 // Externe Deklaration der Verarbeitungsfunktion fuer empfangene Konfigurationen (model_page.cpp)
 extern void handle_received_config_logic(void);
@@ -118,6 +120,57 @@ static uint32_t remotifyModelAssemblyCrc = 0;
 static uint32_t remotifyModelAssemblyTransaction = 0;
 static uint8_t remotifyModelAssemblyMac[6] = {0};
 static unsigned long remotifyModelAssemblyLastMs = 0;
+static uint8_t remotifyOperationFrame[250] = {0};
+static size_t remotifyOperationFrameSize = 0;
+static uint32_t remotifyOperationTransaction = 0;
+static unsigned long remotifyOperationSentMs = 0;
+static uint8_t remotifyOperationRetries = 0;
+static uint8_t remotifyOperationRequestType = 0;
+static bool remotifyOperationPending = false;
+static bool remotifyOperationStatusReady = false;
+static remotify::OperationStatus remotifyOperationStatus = {};
+static uint32_t remotifyOperationStatusTransaction = 0;
+static portMUX_TYPE remotifyOperationMux = portMUX_INITIALIZER_UNLOCKED;
+static remotify::OperationResult lastRemotifyOperationResult =
+    remotify::OperationResult::Invalid;
+static uint32_t nextRemotifyOperationId = 1U;
+struct RemotifyChannelOutputConfig {
+  int16_t constrainMin;
+  int16_t constrainMax;
+  int16_t centerOffset;
+};
+static RemotifyChannelOutputConfig remotifyOutputConfig[remotify::kChannelCount] = {};
+static portMUX_TYPE remotifyOutputConfigMux = portMUX_INITIALIZER_UNLOCKED;
+
+static void syncRemotifyOutputConfig(void) {
+  if (!activeRemotifyModel) return;
+  portENTER_CRITICAL(&remotifyOutputConfigMux);
+  for (uint8_t i = 0; i < remotify::kChannelCount; ++i) {
+    const remotify::ChannelDefinition &channel =
+        activeRemotifyModel->channels[i];
+    remotifyOutputConfig[i] = {channel.constrainMin, channel.constrainMax,
+                               channel.centerOffset};
+  }
+  portEXIT_CRITICAL(&remotifyOutputConfigMux);
+}
+
+bool getRemotifyChannelOutputConfig(uint8_t channelIndex,
+                                    int16_t *constrainMin,
+                                    int16_t *constrainMax,
+                                    int16_t *centerOffset) {
+  if (channelIndex >= remotify::kChannelCount || !constrainMin ||
+      !constrainMax || !centerOffset || !activeRemotifyModelValid) {
+    return false;
+  }
+  portENTER_CRITICAL(&remotifyOutputConfigMux);
+  const RemotifyChannelOutputConfig config =
+      remotifyOutputConfig[channelIndex];
+  portEXIT_CRITICAL(&remotifyOutputConfigMux);
+  *constrainMin = config.constrainMin;
+  *constrainMax = config.constrainMax;
+  *centerOffset = config.centerOffset;
+  return true;
+}
 
 static void reset_remotify_model_assembly(void) {
   remotifyModelAssemblyMask = 0;
@@ -273,12 +326,116 @@ void process_pending_received_config(void) {
   handle_received_config_logic();
 }
 
-bool acceptPendingRemotifyModel(void) {
-  if (!pendingRemotifyModelValid || !pendingRemotifyModelCompatible ||
+static const char *getRemotifyRoleName(remotify::ChannelRole role) {
+  switch (role) {
+    case remotify::ChannelRole::STEERING: return "STEERING";
+    case remotify::ChannelRole::THROTTLE: return "THROTTLE";
+    case remotify::ChannelRole::GEARBOX: return "GEARBOX";
+    case remotify::ChannelRole::LIGHT: return "LIGHT";
+    case remotify::ChannelRole::INDICATOR: return "INDICATOR";
+    case remotify::ChannelRole::HORN: return "HORN";
+    case remotify::ChannelRole::WINCH: return "WINCH";
+    case remotify::ChannelRole::MISC: return "MISC";
+    case remotify::ChannelRole::NONE:
+    default: return "NONE";
+  }
+}
+
+static bool initializeRemotifySenderProfile(int modelIndex) {
+  if (!pairedModels || modelIndex < 0 || modelIndex >= MAX_PAIRED_MODELS ||
+      pairedModels[modelIndex].config.channelCount != 0 ||
+      !activeRemotifyModel) return false;
+
+  ModelConfig profile = {};
+  strncpy(profile.modelName, activeRemotifyModel->modelName,
+          sizeof(profile.modelName) - 1U);
+  profile.channelCount = MAX_CHANNELS;
+  for (uint8_t i = 0; i < MAX_CHANNELS; ++i) {
+    const remotify::ChannelDefinition &modelChannel =
+        activeRemotifyModel->channels[i];
+    ChannelConfig &channel = profile.channels[i];
+    if (modelChannel.role == remotify::ChannelRole::NONE) {
+      snprintf(channel.name, sizeof(channel.name), "CH%02u",
+               static_cast<unsigned>(i + 1U));
+    } else {
+      strncpy(channel.name, getRemotifyRoleName(modelChannel.role),
+              sizeof(channel.name) - 1U);
+    }
+    channel.hardwareInputChannel = 0;
+    channel.type = static_cast<uint8_t>(modelChannel.type);
+    channel.behaviour = BEHAVIOUR_RESTORE_ZERO;
+    channel.curveType = CURVE_LINEAR;
+    channel.failsafeType = FAILSAFE_VALUE;
+    channel.failsafeValue = modelChannel.failsafeValue;
+    channel.constrainMin = 0;
+    channel.constrainMax = 0;
+    channel.trim = 0;
+    channel.dampingForward = 0;
+    channel.dampingReturn = 0;
+    channel.deadband = 0;
+    channel.increment = 20;
+    if (modelChannel.type == remotify::ChannelType::MultiState) {
+      size_t used = 0;
+      for (uint8_t state = 0; state < modelChannel.stateCount; ++state) {
+        const int written = snprintf(
+            channel.states + used, sizeof(channel.states) - used,
+            "%s%s", state == 0 ? "" : ",",
+            modelChannel.stateName[state]);
+        if (written < 0 ||
+            static_cast<size_t>(written) >= sizeof(channel.states) - used) {
+          channel.states[0] = '\0';
+          break;
+        }
+        used += static_cast<size_t>(written);
+      }
+    }
+  }
+  pairedModels[modelIndex].config = profile;
+  save_paired_models_to_fs();
+  return true;
+}
+
+static bool isRemotifyProfileCompatibleWithModel(void) {
+  if (!pairedModels || activeModelIndex < 0 ||
+      activeModelIndex >= MAX_PAIRED_MODELS || !activeRemotifyModelValid) {
+    return false;
+  }
+  const ModelConfig &profile = pairedModels[activeModelIndex].config;
+  if (profile.channelCount > MAX_CHANNELS) return false;
+  for (uint8_t i = 0; i < 16U; ++i) {
+    const remotify::ChannelDefinition &channel =
+        activeRemotifyModel->channels[i];
+    if (!channel.active) continue;
+    if (i >= profile.channelCount ||
+        profile.channels[i].type != static_cast<uint8_t>(channel.type)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool acceptPendingRemotifyModel(bool profileSaved) {
+  if (!pendingRemotifyModelValid ||
       !remotify::validateModelDefinition(pendingRemotifyModel)) {
     return false;
   }
+  if (!pendingRemotifyModelCompatible &&
+      !(profileSaved && isRemotifyProfileCompatibleWithModel())) {
+    return false;
+  }
+  pendingRemotifyModelCompatible = true;
   activeRemotifyModelValid = true;
+  syncRemotifyOutputConfig();
+  const bool createdProfile =
+      initializeRemotifySenderProfile(activeModelIndex);
+  if (createdProfile && pairedModels && activeModelIndex >= 0 &&
+      activeModelIndex < MAX_PAIRED_MODELS) {
+    portENTER_CRITICAL(&configMux);
+    currentConfig = pairedModels[activeModelIndex].config;
+    portEXIT_CRITICAL(&configMux);
+    lastSavedConfig = pairedModels[activeModelIndex].config;
+    is_config_changed = false;
+  }
   remotifyControlReady = false;
 
   remotify::ControlAcceptance acceptance = {};
@@ -303,7 +460,392 @@ bool acceptPendingRemotifyModel(void) {
   return true;
 }
 
+bool isRemotifyOperationPending(void) {
+  return remotifyOperationPending;
+}
+
+remotify::OperationResult getLastRemotifyOperationResult(void) {
+  return lastRemotifyOperationResult;
+}
+
+static bool beginRemotifyOperation(uint8_t requestType,
+                                   const uint8_t *frame, size_t frameSize) {
+  const bool accessOperation =
+      requestType == static_cast<uint8_t>(remotify::MessageType::ModelLock) ||
+      requestType == static_cast<uint8_t>(remotify::MessageType::ModelReserve);
+  if (!activeRemotifyModelValid ||
+      (!remotifyControlReady && !accessOperation) || !frame ||
+      frameSize == 0 || frameSize > sizeof(remotifyOperationFrame)) {
+    return false;
+  }
+  remotify::FrameHeader frameHeader = {};
+  if (!remotify::decodeHeader(frame, frameSize, &frameHeader, nullptr) ||
+      frameHeader.session != remotifySession ||
+      frameHeader.type != requestType) {
+    return false;
+  }
+  portENTER_CRITICAL(&remotifyOperationMux);
+  if (remotifyOperationPending) {
+    portEXIT_CRITICAL(&remotifyOperationMux);
+    return false;
+  }
+  memcpy(remotifyOperationFrame, frame, frameSize);
+  remotifyOperationFrameSize = frameSize;
+  remotifyOperationRequestType = requestType;
+  remotifyOperationTransaction = frameHeader.transaction;
+  remotifyControlSequence = frameHeader.sequence;
+  nextRemotifyOperationId = frameHeader.transaction;
+  remotifyOperationPending = true;
+  remotifyOperationStatusReady = false;
+  remotifyOperationRetries = 0;
+  remotifyOperationSentMs = millis();
+  lastRemotifyOperationResult = remotify::OperationResult::Busy;
+  portEXIT_CRITICAL(&remotifyOperationMux);
+  const esp_err_t result = esp_now_send(receiverMAC, remotifyOperationFrame,
+                                        remotifyOperationFrameSize);
+  if (result != ESP_OK) {
+    portENTER_CRITICAL(&remotifyOperationMux);
+    remotifyOperationPending = false;
+    portEXIT_CRITICAL(&remotifyOperationMux);
+    lastRemotifyOperationResult = remotify::OperationResult::SendFailure;
+    return false;
+  }
+  return true;
+}
+
+bool sendRemotifyModelPatch(const remotify::ModelPatch &patch) {
+  if (!activeRemotifyModel || !activeRemotifyModelValid ||
+      !remotifyControlReady ||
+      memcmp(patch.modelMac, receiverMAC, 6) != 0 ||
+      patch.baseRevision != activeRemotifyModel->revision) {
+    return false;
+  }
+  uint8_t frame[remotify::kFrameHeaderSize + 14U + 32U +
+                remotify::kFrameCrcSize];
+  size_t frameSize = 0;
+  uint32_t sequence = remotifyControlSequence + 1U;
+  uint32_t transaction = nextRemotifyOperationId + 1U;
+  if (sequence == 0) sequence = 1U;
+  if (transaction == 0) transaction = 1U;
+  if (!remotify::encodeModelPatch(
+          frame, sizeof(frame), &frameSize, remotifySession, sequence,
+          transaction, patch)) {
+    return false;
+  }
+  return beginRemotifyOperation(
+      static_cast<uint8_t>(remotify::MessageType::ModelPatch), frame,
+      frameSize);
+}
+
+bool sendRemotifyModelAccess(bool reservation,
+                             remotify::AccessAction action) {
+  if (!activeRemotifyModel || !activeRemotifyModelValid ||
+      remotifySession == 0) return false;
+  remotify::AccessRequest request = {};
+  memcpy(request.modelMac, receiverMAC, sizeof(request.modelMac));
+  request.action = static_cast<uint8_t>(action);
+  const uint8_t type = static_cast<uint8_t>(
+      reservation ? remotify::MessageType::ModelReserve
+                  : remotify::MessageType::ModelLock);
+  uint8_t frame[remotify::kFrameHeaderSize + 7U +
+                remotify::kFrameCrcSize];
+  size_t frameSize = 0;
+  uint32_t sequence = remotifyControlSequence + 1U;
+  uint32_t transaction = nextRemotifyOperationId + 1U;
+  if (sequence == 0) sequence = 1U;
+  if (transaction == 0) transaction = 1U;
+  if (!remotify::encodeAccessRequest(
+          frame, sizeof(frame), &frameSize, type, remotifySession,
+          sequence, transaction, request)) {
+    return false;
+  }
+  return beginRemotifyOperation(type, frame, frameSize);
+}
+
+static bool applyRemotifyPatchLocally(const remotify::ModelPatch &patch,
+                                      bool *structuralChange) {
+  if (!activeRemotifyModel || !structuralChange) return false;
+  remotify::ModelDefinition &model = *activeRemotifyModel;
+  *structuralChange = false;
+  if (patch.channelId > remotify::kChannelCount ||
+      patch.valueLength == 0 || patch.valueLength > sizeof(patch.value)) {
+    return false;
+  }
+  remotify::ChannelDefinition *channel =
+      patch.channelId == 0 ? nullptr
+                           : &model.channels[patch.channelId - 1U];
+  if (patch.channelId == 0 &&
+      patch.fieldId != static_cast<uint8_t>(remotify::ModelField::ModelName)) {
+    return false;
+  }
+  const uint32_t previousRevision = model.revision;
+  const uint32_t previousFingerprint = model.fingerprint;
+  remotify::ChannelDefinition previousChannel = {};
+  if (channel) previousChannel = *channel;
+  char previousModelName[sizeof(model.modelName)];
+  memcpy(previousModelName, model.modelName, sizeof(previousModelName));
+  bool valid = false;
+
+  const auto recomputeStatePwm = [](remotify::ChannelDefinition &definition) {
+    for (uint8_t state = 0; state < definition.stateCount; ++state) {
+      const uint32_t numerator = (2U * state + 1U) * 1000U;
+      definition.statePwm[state] = static_cast<uint16_t>(
+          1000U + (numerator + definition.stateCount) /
+                      (2U * definition.stateCount));
+    }
+  };
+
+  if (!channel) {
+    if (patch.valueLength >= 2U &&
+        patch.valueLength <= sizeof(model.modelName) &&
+        patch.value[patch.valueLength - 1U] == '\0' &&
+        memchr(patch.value, '\0', patch.valueLength) ==
+            patch.value + patch.valueLength - 1U) {
+      memcpy(model.modelName, patch.value, patch.valueLength);
+      memset(model.modelName + patch.valueLength, 0,
+             sizeof(model.modelName) - patch.valueLength);
+      valid = true;
+    }
+  } else {
+    const uint8_t *value = patch.value;
+    switch (static_cast<remotify::ModelField>(patch.fieldId)) {
+      case remotify::ModelField::Active:
+        if (patch.valueLength == 1U && value[0] <= 1U) {
+          channel->active = value[0];
+          valid = true;
+        }
+        break;
+      case remotify::ModelField::Role:
+        if (patch.valueLength == 1U &&
+            value[0] <= static_cast<uint8_t>(remotify::ChannelRole::MISC)) {
+          channel->role = static_cast<remotify::ChannelRole>(value[0]);
+          valid = true;
+        }
+        break;
+      case remotify::ModelField::Type:
+        if (patch.valueLength == 1U &&
+            value[0] <= static_cast<uint8_t>(remotify::ChannelType::MultiState)) {
+          channel->type = static_cast<remotify::ChannelType>(value[0]);
+          if (channel->type != remotify::ChannelType::MultiState) {
+            channel->stateCount = 0;
+          } else if (channel->stateCount < 2U) {
+            channel->stateCount = 2U;
+            strncpy(channel->stateName[0],
+                    channel->role == remotify::ChannelRole::GEARBOX
+                        ? "N" : "0",
+                    sizeof(channel->stateName[0]) - 1U);
+            strncpy(channel->stateName[1], "1",
+                    sizeof(channel->stateName[1]) - 1U);
+          }
+          if (channel->type == remotify::ChannelType::MultiState) {
+            recomputeStatePwm(*channel);
+          }
+          valid = true;
+        }
+        break;
+      case remotify::ModelField::ConstrainMin:
+      case remotify::ModelField::ConstrainMax:
+      case remotify::ModelField::CenterOffset:
+      case remotify::ModelField::FailsafeValue:
+        if (patch.valueLength == 2U) {
+          const int16_t signedValue =
+              static_cast<int16_t>(remotify::getU16le(value));
+          if (patch.fieldId ==
+              static_cast<uint8_t>(remotify::ModelField::ConstrainMin)) {
+            channel->constrainMin = signedValue;
+          } else if (patch.fieldId ==
+                     static_cast<uint8_t>(remotify::ModelField::ConstrainMax)) {
+            channel->constrainMax = signedValue;
+          } else if (patch.fieldId ==
+                     static_cast<uint8_t>(remotify::ModelField::CenterOffset)) {
+            channel->centerOffset = signedValue;
+          } else {
+            channel->failsafeValue = remotify::getU16le(value);
+          }
+          valid = true;
+        }
+        break;
+      case remotify::ModelField::FailsafeMode:
+        if (patch.valueLength == 1U &&
+            value[0] <= static_cast<uint8_t>(remotify::FailsafeMode::Value)) {
+          channel->failsafeMode =
+              static_cast<remotify::FailsafeMode>(value[0]);
+          valid = true;
+        }
+        break;
+      case remotify::ModelField::StateCount:
+        if (patch.valueLength == 1U && value[0] <= 20U) {
+          channel->stateCount = value[0];
+          recomputeStatePwm(*channel);
+          valid = true;
+        }
+        break;
+      case remotify::ModelField::StateName:
+        if (patch.elementIndex < channel->stateCount &&
+            patch.valueLength > 1U &&
+            patch.valueLength <= sizeof(channel->stateName[0]) &&
+            value[patch.valueLength - 1U] == '\0' &&
+            memchr(value, '\0', patch.valueLength) ==
+                value + patch.valueLength - 1U) {
+          memcpy(channel->stateName[patch.elementIndex], value,
+                 patch.valueLength);
+          memset(channel->stateName[patch.elementIndex] + patch.valueLength,
+                 0, sizeof(channel->stateName[patch.elementIndex]) -
+                        patch.valueLength);
+          valid = true;
+        }
+        break;
+      case remotify::ModelField::ModelName:
+      default:
+        break;
+    }
+  }
+
+  if (!valid || !remotify::validateModelDefinition(model)) {
+    if (channel) *channel = previousChannel;
+    memcpy(model.modelName, previousModelName, sizeof(model.modelName));
+    model.revision = previousRevision;
+    model.fingerprint = previousFingerprint;
+    return false;
+  }
+  if (channel &&
+      (channel->active != previousChannel.active ||
+       channel->type != previousChannel.type)) {
+    *structuralChange = true;
+  }
+  return true;
+}
+
+static void processRemotifyOperationResult(void) {
+  remotify::OperationStatus status = {};
+  uint32_t statusTransaction = 0;
+  uint32_t expectedTransaction = 0;
+  bool haveStatus = false;
+  bool timedOut = false;
+  uint8_t requestType = 0;
+  uint8_t savedFrame[250] = {0};
+  size_t savedFrameSize = 0;
+  uint8_t operationFrame[250] = {0};
+  size_t operationFrameSize = 0;
+
+  portENTER_CRITICAL(&remotifyOperationMux);
+  if (remotifyOperationPending && remotifyOperationStatusReady) {
+    status = remotifyOperationStatus;
+    statusTransaction = remotifyOperationStatusTransaction;
+    haveStatus = true;
+    requestType = remotifyOperationRequestType;
+    expectedTransaction = remotifyOperationTransaction;
+    operationFrameSize = remotifyOperationFrameSize;
+    memcpy(operationFrame, remotifyOperationFrame, operationFrameSize);
+    remotifyOperationStatusReady = false;
+    remotifyOperationPending = false;
+  } else if (remotifyOperationPending &&
+             millis() - remotifyOperationSentMs >=
+                 remotify::kAckTimeoutMs) {
+    if (remotifyOperationRetries < remotify::kRetryCount) {
+      ++remotifyOperationRetries;
+      remotifyOperationSentMs = millis();
+      savedFrameSize = remotifyOperationFrameSize;
+      memcpy(savedFrame, remotifyOperationFrame, savedFrameSize);
+    } else {
+      remotifyOperationPending = false;
+      lastRemotifyOperationResult = remotify::OperationResult::Timeout;
+      timedOut = true;
+    }
+  }
+  portEXIT_CRITICAL(&remotifyOperationMux);
+
+  if (timedOut) {
+    SerialInterface::printError(
+        "[REMOTIFY] OTA-Operation ohne Anwendungs-ACK; Verbindung bleibt im bisherigen Zustand.");
+  }
+  if (savedFrameSize > 0) {
+    const esp_err_t sendResult =
+        esp_now_send(receiverMAC, savedFrame, savedFrameSize);
+    if (sendResult != ESP_OK) {
+      SerialInterface::printError(
+          "[REMOTIFY] Wiederholung einer OTA-Operation konnte nicht gesendet werden.");
+    }
+  }
+  if (!haveStatus || statusTransaction != expectedTransaction) return;
+  lastRemotifyOperationResult = status.result;
+  if (status.result != remotify::OperationResult::Accepted) {
+    SerialInterface::printError(
+        "[REMOTIFY] OTA-Operation abgelehnt (Code %u, Revision %lu).",
+        static_cast<unsigned>(status.result),
+        static_cast<unsigned long>(status.revision));
+    if (status.result == remotify::OperationResult::StaleRevision) {
+      requestRemotifyModelFromPeer(receiverMAC);
+    }
+    return;
+  }
+
+  if (!activeRemotifyModel || !activeRemotifyModelValid) return;
+  bool structuralChange = false;
+  if (requestType ==
+      static_cast<uint8_t>(remotify::MessageType::ModelPatch)) {
+    remotify::ModelPatch patch = {};
+    if (!remotify::decodeModelPatch(
+            operationFrame, operationFrameSize, &patch,
+            nullptr, nullptr, nullptr) ||
+        !applyRemotifyPatchLocally(patch, &structuralChange)) {
+      remotifyControlReady = false;
+      requestRemotifyModelFromPeer(receiverMAC);
+      return;
+    }
+  } else if (requestType ==
+             static_cast<uint8_t>(remotify::MessageType::ModelLock)) {
+    activeRemotifyModel->modelDefinitionLocked =
+        memcmp(status.ownerMac, "\0\0\0\0\0\0", 6) != 0;
+    memcpy(activeRemotifyModel->ownerMac, status.ownerMac, 6);
+  } else if (requestType ==
+             static_cast<uint8_t>(remotify::MessageType::ModelReserve)) {
+    activeRemotifyModel->reserved =
+        memcmp(status.ownerMac, "\0\0\0\0\0\0", 6) != 0;
+    memcpy(activeRemotifyModel->reservedOwnerMac, status.ownerMac, 6);
+  }
+
+  activeRemotifyModel->revision = status.revision;
+  activeRemotifyModel->fingerprint = status.fingerprint;
+  if (!remotify::validateModelDefinition(*activeRemotifyModel) ||
+      remotify::calculateModelFingerprint(*activeRemotifyModel) !=
+          status.fingerprint) {
+    remotifyControlReady = false;
+    requestRemotifyModelFromPeer(receiverMAC);
+    return;
+  }
+  if (structuralChange) {
+    remotifyControlReady = false;
+    pendingRemotifyModelValid = true;
+    pendingRemotifyModelCompatible = false;
+    pendingRemotifyModelIsInitial = false;
+    pendingRemotifyNeedsProcessing = false;
+    pendingRemotifyAcceptSent = false;
+    memcpy(pendingRemotifyModelMac, receiverMAC, 6);
+    remotify::ModelDefinition *previous =
+        static_cast<remotify::ModelDefinition *>(
+            malloc(sizeof(remotify::ModelDefinition)));
+    if (previous &&
+        remotify::loadStoredModelDefinition(activeRemotifyModel->modelMac,
+                                            previous)) {
+      show_remotify_model_change_popup(*activeRemotifyModel, previous, false,
+                                       false);
+    } else {
+      show_remotify_model_change_popup(*activeRemotifyModel, nullptr, false,
+                                       false);
+    }
+    free(previous);
+  } else if (!remotify::saveStoredModelDefinition(*activeRemotifyModel)) {
+    remotifyControlReady = false;
+    requestRemotifyModelFromPeer(receiverMAC);
+    return;
+  }
+  syncRemotifyOutputConfig();
+  refresh_models_list_ui();
+}
+
 void process_pending_remotify_model(void) {
+  processRemotifyOperationResult();
   const unsigned long now = millis();
   if (pendingRemotifyModelValid && pendingRemotifyAcceptSent &&
       !remotifyControlReady && now - remotifyAcceptanceMs >= 500U &&
@@ -336,6 +878,16 @@ void process_pending_remotify_model(void) {
     pendingRemotifyNeedsProcessing = true;
     return;
   }
+  if (!remotify::validateModelDefinition(pendingRemotifyModel)) {
+    heap_caps_free(accepted);
+    pendingRemotifyModelValid = false;
+    activeRemotifyModelValid = false;
+    SerialInterface::printError(
+        "[REMOTIFY] Empfangenes Modell ist ungueltig; Steuerung bleibt gesperrt.");
+    return;
+  }
+  activeRemotifyModelValid = true;
+  syncRemotifyOutputConfig();
   const bool hasAccepted = remotify::loadStoredModelDefinition(
       pendingRemotifyModel.modelMac, accepted);
   pendingRemotifyModelIsInitial = !hasAccepted;
@@ -437,6 +989,37 @@ static void onDataReceive(const uint8_t *macAddr, const uint8_t *incomingData, i
     }
   }
   if (senderIndex < 0) {
+    return;
+  }
+
+  if (frameHeader.type ==
+          static_cast<uint8_t>(remotify::MessageType::ModelPatchStatus) ||
+      frameHeader.type ==
+          static_cast<uint8_t>(remotify::MessageType::ModelLockStatus) ||
+      frameHeader.type ==
+          static_cast<uint8_t>(remotify::MessageType::ModelReserveStatus)) {
+    remotify::OperationStatus status = {};
+    uint32_t session = 0;
+    uint32_t sequence = 0;
+    uint32_t transaction = 0;
+    if (!remotify::decodeOperationStatus(
+            incomingData, static_cast<size_t>(len), frameHeader.type,
+            &status, &session, &sequence, &transaction) ||
+        session != remotifySession ||
+        memcmp(status.modelMac, receiverMAC, 6) != 0 ||
+        memcmp(macAddr, receiverMAC, 6) != 0) {
+      return;
+    }
+    (void)sequence;
+    portENTER_CRITICAL(&remotifyOperationMux);
+    if (remotifyOperationPending &&
+        transaction == remotifyOperationTransaction &&
+        status.requestType == remotifyOperationRequestType) {
+      remotifyOperationStatus = status;
+      remotifyOperationStatusTransaction = transaction;
+      remotifyOperationStatusReady = true;
+    }
+    portEXIT_CRITICAL(&remotifyOperationMux);
     return;
   }
 
@@ -566,18 +1149,20 @@ static void onDataReceive(const uint8_t *macAddr, const uint8_t *incomingData, i
             channel.type != remotify::ChannelType::MultiState) {
           continue;
         }
+        uint8_t nearestState = 0;
+        uint16_t nearestDistance = UINT16_MAX;
         for (uint8_t state = 0; state < channel.stateCount; ++state) {
-          if (channel.statePwm[state] != telemetry.actualGearPwm) continue;
-          if (strcmp(channel.stateName[state], "N") == 0) {
-            translated.currentGear = 0;
-          } else if (channel.stateName[state][0] == 'R') {
-            translated.currentGear = 0;
-          } else {
-            translated.currentGear = static_cast<uint8_t>(
-                atoi(channel.stateName[state]));
+          const uint16_t statePwm = channel.statePwm[state];
+          const uint16_t distance =
+              statePwm > telemetry.actualGearPwm
+                  ? statePwm - telemetry.actualGearPwm
+                  : telemetry.actualGearPwm - statePwm;
+          if (distance < nearestDistance) {
+            nearestDistance = distance;
+            nearestState = state;
           }
-          break;
         }
+        translated.currentGear = nearestState;
         break;
       }
     }
