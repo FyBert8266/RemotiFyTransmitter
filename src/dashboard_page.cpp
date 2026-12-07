@@ -45,6 +45,7 @@ static lv_obj_t *tab_dashboard = NULL;
 static lv_obj_t *cont_gear_bar = NULL;
 static lv_obj_t *btn_gear_mode = NULL;
 static lv_obj_t *lbl_gear_mode = NULL;
+static lv_obj_t *gear_mode_overlay = NULL;
 
 // Sektionen & Dynamische Container
 static lv_obj_t *cont_lighting_col = NULL;
@@ -67,7 +68,8 @@ static lv_obj_t *popup_vol_win = NULL;
 static lv_obj_t *lbl_popup_vol_level = NULL;
 
 // Zustandsvariablen
-static bool drivingAutoMode = true;               // true = Vollautomatik ("D"), false = Sequenziell ("M")
+static uint8_t drivingGearboxMode = 0;
+static uint8_t drivingForwardGearLimit = 0;
 static portMUX_TYPE gearModeMux = portMUX_INITIALIZER_UNLOCKED;
 static uint8_t currentActiveGear = 2;             // Startgang
 static volatile bool winchMasterEnabled = true;  // true = Sperrschalter aktiv (Kanal auf 1500 us fixiert)
@@ -87,6 +89,8 @@ uint16_t virtual_channel_raw[MAX_CHANNELS] = { 1500 };
 
 // Prototypen fuer Callbacks
 static void gear_mode_switch_event_cb(lv_event_t *e);
+static void gear_mode_overlay_event_cb(lv_event_t *e);
+static void gear_mode_option_event_cb(lv_event_t *e);
 static void volume_bar_event_cb(lv_event_t *e);
 static void volume_slider_event_cb(lv_event_t *e);
 static void close_popup_event_cb(lv_event_t *e);
@@ -374,9 +378,16 @@ void on_active_model_changed_ui_hook(int newModelIndex) {
 
 bool is_automatic_gear_mode_enabled(void) {
   portENTER_CRITICAL(&gearModeMux);
-  const bool automaticMode = drivingAutoMode;
+  const bool automaticMode = drivingGearboxMode != 3U;
   portEXIT_CRITICAL(&gearModeMux);
   return automaticMode;
+}
+
+uint8_t get_remotify_forward_gear_limit(void) {
+  portENTER_CRITICAL(&gearModeMux);
+  const uint8_t limit = drivingForwardGearLimit;
+  portEXIT_CRITICAL(&gearModeMux);
+  return limit;
 }
 
 #pragma endregion
@@ -392,6 +403,7 @@ void build_dashboard_tab(lv_obj_t *parent_tab) {
 
   tab_dashboard = parent_tab;
   lv_obj_clean(tab_dashboard);
+  gear_mode_overlay = NULL;
   lv_obj_set_scrollable(tab_dashboard, false);
   lv_obj_set_style_pad_all(tab_dashboard, 1, 0);
   lv_obj_set_style_border_width(tab_dashboard, 0, 0);
@@ -471,7 +483,15 @@ void build_dashboard_tab(lv_obj_t *parent_tab) {
   lv_obj_add_event_cb(btn_gear_mode, gear_mode_switch_event_cb, LV_EVENT_CLICKED, NULL);
 
   lbl_gear_mode = lv_label_create(btn_gear_mode);
-  lv_label_set_text(lbl_gear_mode, drivingAutoMode ? "D" : "M");
+  if (drivingGearboxMode == 3U) {
+    lv_label_set_text(lbl_gear_mode, "M");
+  } else if (drivingForwardGearLimit == 2U) {
+    lv_label_set_text(lbl_gear_mode, "D2");
+  } else if (drivingForwardGearLimit == 4U) {
+    lv_label_set_text(lbl_gear_mode, "D4");
+  } else {
+    lv_label_set_text(lbl_gear_mode, "D");
+  }
   lv_obj_center(lbl_gear_mode);
   lv_obj_set_style_text_font(lbl_gear_mode, &lv_font_montserrat_16, 0);
   lv_obj_set_style_text_color(lbl_gear_mode, lv_color_black(), 0);
@@ -722,21 +742,77 @@ void build_dashboard_tab(lv_obj_t *parent_tab) {
 
 static void gear_mode_switch_event_cb(lv_event_t *e) {
   (void)e;
+  if (!tab_dashboard || !btn_gear_mode || gear_mode_overlay) return;
+
+  gear_mode_overlay = lv_obj_create(tab_dashboard);
+  lv_obj_set_size(gear_mode_overlay, lv_obj_get_width(tab_dashboard),
+                  lv_obj_get_height(tab_dashboard));
+  lv_obj_set_style_bg_opa(gear_mode_overlay, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_border_width(gear_mode_overlay, 0, 0);
+  lv_obj_set_style_pad_all(gear_mode_overlay, 0, 0);
+  lv_obj_set_scrollable(gear_mode_overlay, false);
+  lv_obj_add_event_cb(gear_mode_overlay, gear_mode_overlay_event_cb,
+                      LV_EVENT_CLICKED, NULL);
+
+  lv_obj_t *options = lv_obj_create(gear_mode_overlay);
+  lv_obj_set_size(options, 46, 120);
+  lv_obj_set_style_pad_all(options, 0, 0);
+  lv_obj_set_style_pad_row(options, 0, 0);
+  lv_obj_set_style_border_width(options, 1, 0);
+  lv_obj_set_style_radius(options, 0, 0);
+  lv_obj_set_flex_flow(options, LV_FLEX_FLOW_COLUMN);
+  lv_obj_set_scrollable(options, false);
+  lv_obj_align_to(options, btn_gear_mode, LV_ALIGN_TOP_LEFT, 0, 0);
+
+  static const uint8_t optionModes[] = {0, 1, 2, 3};
+  static const char *optionLabels[] = {"D", "D2", "D4", "M"};
+  for (size_t i = 0; i < sizeof(optionModes); ++i) {
+    lv_obj_t *option = lv_button_create(options);
+    lv_obj_set_size(option, 44, 29);
+    lv_obj_set_style_radius(option, 0, 0);
+    lv_obj_set_style_pad_all(option, 0, 0);
+    lv_obj_add_event_cb(option, gear_mode_option_event_cb, LV_EVENT_CLICKED,
+                        (void *)&optionModes[i]);
+    lv_obj_t *label = lv_label_create(option);
+    lv_label_set_text(label, optionLabels[i]);
+    lv_obj_center(label);
+  }
+}
+
+static void gear_mode_overlay_event_cb(lv_event_t *e) {
+  (void)e;
+  if (gear_mode_overlay && lv_obj_is_valid(gear_mode_overlay)) {
+    lv_obj_del(gear_mode_overlay);
+  }
+  gear_mode_overlay = NULL;
+}
+
+static void gear_mode_option_event_cb(lv_event_t *e) {
+  const uint8_t *selectedMode =
+      static_cast<const uint8_t *>(lv_event_get_user_data(e));
+  if (!selectedMode || !lbl_gear_mode) return;
+
   portENTER_CRITICAL(&gearModeMux);
-  drivingAutoMode = !drivingAutoMode;
-  const bool automaticMode = drivingAutoMode;
+  drivingGearboxMode = *selectedMode == 3U ? 1U : 0U;
+  drivingForwardGearLimit =
+      *selectedMode == 1U ? 2U : (*selectedMode == 2U ? 4U : 0U);
   portEXIT_CRITICAL(&gearModeMux);
-  if (automaticMode) {
-    lv_label_set_text(lbl_gear_mode, "D");
+
+  lv_label_set_text(lbl_gear_mode, *selectedMode == 3U ? "M" :
+                    (*selectedMode == 1U ? "D2" :
+                     (*selectedMode == 2U ? "D4" : "D")));
   if (SerialInterface::isModuleEnabled(SerialInterface::Module::UI)) {
-    SerialInterface::printDebug(SerialInterface::Module::UI, "[DEBUG] Getriebemodus: Vollautomatik (D)");
+    SerialInterface::printDebug(
+        SerialInterface::Module::UI, "[DEBUG] Getriebemodus gesetzt: %s",
+        *selectedMode == 3U ? "M" :
+        (*selectedMode == 1U ? "D2" :
+         (*selectedMode == 2U ? "D4" : "D")));
   }
-  } else {
-    lv_label_set_text(lbl_gear_mode, "M");
-  if (SerialInterface::isModuleEnabled(SerialInterface::Module::UI)) {
-    SerialInterface::printDebug(SerialInterface::Module::UI, "[DEBUG] Getriebemodus: Sequenziell (M)");
+
+  if (gear_mode_overlay && lv_obj_is_valid(gear_mode_overlay)) {
+    lv_obj_del(gear_mode_overlay);
   }
-  }
+  gear_mode_overlay = NULL;
 }
 
 static void winch_toggle_event_cb(lv_event_t *e) {

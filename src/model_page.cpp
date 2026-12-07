@@ -259,6 +259,9 @@ void save_paired_model_config_by_index(int idx) {
   saveConfigToFlash(pairedModels[idx].config);
   save_paired_models_to_fs();
   paired_config_dirty[idx] = false;
+  if (get_connected_paired_model_index() == idx) {
+    acceptPendingRemotifyModel();
+  }
   if (idx == (int)activeModelIndex) {
     lastSavedConfig = currentConfig;
     is_config_changed = false;

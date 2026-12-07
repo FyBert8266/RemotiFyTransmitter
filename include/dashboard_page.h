@@ -40,6 +40,11 @@ void rebuild_dynamic_gear_bar(void);
 bool is_automatic_gear_mode_enabled(void);
 
 /**
+ * @brief Liefert das Vorwaertsganglimit fuer D/D2/D4 (0 = unbegrenzt).
+ */
+uint8_t get_remotify_forward_gear_limit(void);
+
+/**
  * @brief Hook bei Wechsel des aktiven Modells aus espnow_comm.cpp (via lv_async_call).
  * @param newModelIndex Neuer aktiver Modell-Index (-1 = kein Modell aktiv).
  */

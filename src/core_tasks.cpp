@@ -207,7 +207,7 @@ static void core0_realtime_task(void *pvParameters) {
           is_automatic_gear_mode_enabled()
               ? remotify::GearboxMode::Auto
               : remotify::GearboxMode::Manual);
-      liveData.forwardGearLimit = 0;
+      liveData.forwardGearLimit = get_remotify_forward_gear_limit();
       liveData.activeMask = getRemotifyActiveMask();
       for (uint8_t channel = 0; channel < remotify::kChannelCount; ++channel) {
         liveData.channelPwm[channel] = 1500;
