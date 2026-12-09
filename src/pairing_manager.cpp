@@ -36,6 +36,14 @@ static uint8_t pendingMac[6] = {0};
 static char pendingModelName[MAX_NAME_LEN] = {0};
 static uint32_t pendingPairingNonce = 0;
 static bool pendingPairingAck = false;
+static bool pairingAckReceived = false;
+static portMUX_TYPE pairingAckMux = portMUX_INITIALIZER_UNLOCKED;
+static uint8_t pendingPairingFrame[remotify::kFrameHeaderSize + 43 +
+                                   remotify::kFrameCrcSize];
+static size_t pendingPairingFrameSize = 0;
+static unsigned long pendingPairingSentMs = 0;
+static uint8_t pendingPairingRetries = 0;
+static bool pendingPairingPeerAdded = false;
 static lv_obj_t *popup_pairing_win = NULL;
 static lv_obj_t *popup_remotify_model_win = NULL;
 
@@ -316,7 +324,7 @@ static void close_pairing_popup(void) {
 }
 
 /**
- * @brief Event-Callback bei Klick auf "Koppeln" im Bestaetigungs-Popup. Speichert den Peer und aktualisiert das System.
+ * @brief Sendet nach Nutzerbestaetigung die Pairing-Anfrage.
  * @param e Zeiger auf das ausgeloeste LVGL-Ereignis.
  */
 static void btn_confirm_pair_cb(lv_event_t *e) {
@@ -349,44 +357,27 @@ static void btn_confirm_pair_cb(lv_event_t *e) {
   }
 
   if (targetSlot >= 0 && targetSlot < MAX_PAIRED_MODELS) {
-    memset(&pairedModels[targetSlot], 0, sizeof(PairedModelInfo));
-    memcpy(pairedModels[targetSlot].macAddress, pendingMac, 6);
-
-    size_t pendingNameLen = strnlen(pendingModelName, MAX_NAME_LEN - 1);
-    if (pendingNameLen > 0) {
-      strncpy(pairedModels[targetSlot].modelName, pendingModelName, MAX_NAME_LEN - 1);
-    } else {
-      snprintf(pairedModels[targetSlot].modelName, MAX_NAME_LEN, "Modell_%d", targetSlot + 1);
-    }
-    pairedModels[targetSlot].modelName[MAX_NAME_LEN - 1] = '\0';
-
-    pairedModels[targetSlot].isPaired = true;
-    pairedModels[targetSlot].sortOrder = (uint8_t)targetSlot;
-    pairedModels[targetSlot].lastTelemetryTime = millis();
-
-    int count = 0;
-    for (int i = 0; i < MAX_PAIRED_MODELS; i++) {
-      if (pairedModels[i].isPaired) count = i + 1;
-    }
-    pairedModelCount = (int8_t)count;
-
     esp_now_peer_info_t peerInfo;
     memset(&peerInfo, 0, sizeof(peerInfo));
     memcpy(peerInfo.peer_addr, pendingMac, 6);
     peerInfo.channel = 0;
     peerInfo.encrypt = false;
 
-    if (esp_now_is_peer_exist(pendingMac)) {
-      esp_now_del_peer(pendingMac);
+    pendingPairingPeerAdded = false;
+    if (!esp_now_is_peer_exist(pendingMac)) {
+      if (esp_now_add_peer(&peerInfo) != ESP_OK) {
+        SerialInterface::printError("[PAIRING] ESP-NOW Peer konnte nicht registriert werden.");
+        close_pairing_popup();
+        return;
+      }
+      pendingPairingPeerAdded = true;
     }
-    esp_now_add_peer(&peerInfo);
 
-    save_paired_models_to_fs();
     remotify::PairingControl pairing = {};
     pairing.action = static_cast<uint8_t>(remotify::PairingAction::Confirm);
     memcpy(pairing.targetMac, pendingMac, sizeof(pairing.targetMac));
     pairing.nonce = pendingPairingNonce;
-    strncpy(pairing.modelName, pairedModels[targetSlot].modelName,
+    strncpy(pairing.modelName, pendingModelName,
             sizeof(pairing.modelName) - 1);
     const size_t senderNameLen = strnlen(
         sysCalibration.senderName, sizeof(sysCalibration.senderName) - 1);
@@ -394,31 +385,32 @@ static void btn_confirm_pair_cb(lv_event_t *e) {
                             ? sysCalibration.senderName : "RemotiFySender";
     strncpy(pairing.senderName, sName, sizeof(pairing.senderName) - 1);
 
-    uint8_t pairingFrame[remotify::kFrameHeaderSize + 43 +
-                         remotify::kFrameCrcSize];
-    size_t pairingFrameSize = 0;
-    pendingPairingAck = true;
     if (!remotify::encodePairingControl(
-            pairingFrame, sizeof(pairingFrame), &pairingFrameSize,
+            pendingPairingFrame, sizeof(pendingPairingFrame),
+            &pendingPairingFrameSize,
             static_cast<uint8_t>(remotify::MessageType::Hello),
             pendingPairingNonce, pairing)) {
-      pendingPairingAck = false;
+      if (pendingPairingPeerAdded) esp_now_del_peer(pendingMac);
       SerialInterface::printError("[PAIRING] Konnte Bestaetigungsrahmen nicht kodieren.");
       close_pairing_popup();
       return;
     }
-    if (esp_now_send(pendingMac, pairingFrame, pairingFrameSize) != ESP_OK) {
+    portENTER_CRITICAL(&pairingAckMux);
+    pairingAckReceived = false;
+    pendingPairingAck = true;
+    portEXIT_CRITICAL(&pairingAckMux);
+    pendingPairingRetries = 0;
+    pendingPairingSentMs = millis();
+    if (esp_now_send(pendingMac, pendingPairingFrame,
+                     pendingPairingFrameSize) != ESP_OK) {
+      portENTER_CRITICAL(&pairingAckMux);
       pendingPairingAck = false;
+      portEXIT_CRITICAL(&pairingAckMux);
+      if (pendingPairingPeerAdded) esp_now_del_peer(pendingMac);
       SerialInterface::printError("[PAIRING] Bestaetigungsrahmen konnte nicht gesendet werden.");
     }
 
     close_pairing_popup();
-    refresh_models_list_ui();
-
-  if (SerialInterface::isModuleEnabled(SerialInterface::Module::Pairing)) {
-    SerialInterface::printDebug(SerialInterface::Module::Pairing, "[PAIRING] Modell '%s' erfolgreich gekoppelt und in LittleFS gespeichert.",
-                                 pairedModels[targetSlot].modelName);
-  }
   } else {
     SerialInterface::printError("[PAIRING][ERR-FULL] Modellspeicher voll (max. %d)! Schliesse Popup.", MAX_PAIRED_MODELS);
     close_pairing_popup();
@@ -734,18 +726,13 @@ void stop_pairing_window(void) {
 }
 
 bool handle_pairing_ack(const uint8_t *mac, uint32_t nonce) {
-  if (!mac || !pendingPairingAck) return false;
-  if (nonce == 0 || nonce != pendingPairingNonce) return false;
-  if (memcmp(mac, pendingMac, 6) != 0) return false;
-
-  pendingPairingAck = false;
-  trigger_audio_feedback(AUDIO_EVENT_MODEL_SWITCH);
-  if (SerialInterface::isModuleEnabled(SerialInterface::Module::Pairing)) {
-    SerialInterface::printDebug(SerialInterface::Module::Pairing,
-                                "[PAIRING] Pairing-ACK bestaetigt (Nonce 0x%08X).",
-                                (unsigned int)nonce);
-  }
-  return true;
+  if (!mac) return false;
+  portENTER_CRITICAL(&pairingAckMux);
+  const bool matches = pendingPairingAck && nonce != 0 &&
+      nonce == pendingPairingNonce && memcmp(mac, pendingMac, 6) == 0;
+  if (matches) pairingAckReceived = true;
+  portEXIT_CRITICAL(&pairingAckMux);
+  return matches;
 }
 
 bool is_pairing_window_active(void) {
@@ -753,6 +740,66 @@ bool is_pairing_window_active(void) {
 }
 
 void update_pairing_manager(void) {
+  bool acknowledged = false;
+  bool timedOut = false;
+  portENTER_CRITICAL(&pairingAckMux);
+  if (pendingPairingAck && pairingAckReceived) {
+    acknowledged = true;
+  } else if (pendingPairingAck && pendingPairingRetries >= remotify::kRetryCount &&
+             millis() - pendingPairingSentMs >= remotify::kAckTimeoutMs) {
+    timedOut = true;
+  }
+  const bool waitingForAck = pendingPairingAck;
+  portEXIT_CRITICAL(&pairingAckMux);
+
+  if (acknowledged) {
+    int slot = -1;
+    for (int i = 0; i < MAX_PAIRED_MODELS; ++i) {
+      if (!pairedModels[i].isPaired) {
+        slot = i;
+        break;
+      }
+    }
+    if (slot < 0) {
+      SerialInterface::printError("[PAIRING] Kein freier Modellplatz nach Pairing-ACK.");
+      if (pendingPairingPeerAdded) esp_now_del_peer(pendingMac);
+    } else {
+      memset(&pairedModels[slot], 0, sizeof(PairedModelInfo));
+      memcpy(pairedModels[slot].macAddress, pendingMac, 6);
+      strncpy(pairedModels[slot].modelName, pendingModelName, MAX_NAME_LEN - 1);
+      pairedModels[slot].isPaired = true;
+      pairedModels[slot].sortOrder = static_cast<uint8_t>(slot);
+      pairedModels[slot].lastTelemetryTime = millis();
+      if (pairedModelCount <= slot) pairedModelCount = static_cast<int8_t>(slot + 1);
+      save_paired_models_to_fs();
+      refresh_models_list_ui();
+      trigger_audio_feedback(AUDIO_EVENT_MODEL_SWITCH);
+      SerialInterface::printDebug(SerialInterface::Module::Pairing,
+                                  "[PAIRING] Pairing-ACK erhalten; Modell gespeichert.");
+    }
+  } else if (timedOut) {
+    if (pendingPairingPeerAdded) esp_now_del_peer(pendingMac);
+    SerialInterface::printError("[PAIRING] Keine Bestaetigung vom Modell; Pairing fehlgeschlagen.");
+    lv_obj_t *message = lv_msgbox_create(lv_screen_active());
+    lv_msgbox_add_title(message, "Pairing fehlgeschlagen");
+    lv_msgbox_add_text(message, "Keine Bestaetigung vom Modell.");
+    lv_msgbox_add_close_button(message);
+    lv_obj_center(message);
+  } else if (waitingForAck &&
+             millis() - pendingPairingSentMs >= remotify::kAckTimeoutMs) {
+    ++pendingPairingRetries;
+    pendingPairingSentMs = millis();
+    if (esp_now_send(pendingMac, pendingPairingFrame,
+                     pendingPairingFrameSize) != ESP_OK) {
+      SerialInterface::printError("[PAIRING] Wiederholung konnte nicht gesendet werden.");
+    }
+  }
+  if (acknowledged || timedOut) {
+    portENTER_CRITICAL(&pairingAckMux);
+    pendingPairingAck = false;
+    pairingAckReceived = false;
+    portEXIT_CRITICAL(&pairingAckMux);
+  }
   if (pairingWindowActive) {
     if (millis() - pairingWindowStartTime >= PAIRING_WINDOW_DURATION_MS) {
       pairingWindowActive = false;
@@ -772,7 +819,10 @@ void update_pairing_manager(void) {
 
 void handle_discovered_peer_during_pairing(const uint8_t *mac, const char *detectedModelName, uint32_t nonce) {
   if (!pairingWindowActive || !mac || !ensure_paired_models_allocated()) return;
-  if (pendingConfirmationOpen || requestShowPopup) return;
+  portENTER_CRITICAL(&pairingAckMux);
+  const bool awaitingAck = pendingPairingAck;
+  portEXIT_CRITICAL(&pairingAckMux);
+  if (pendingConfirmationOpen || requestShowPopup || awaitingAck) return;
   if (nonce == 0) return;
 
   for (int i = 0; i < MAX_PAIRED_MODELS; i++) {
@@ -783,7 +833,6 @@ void handle_discovered_peer_during_pairing(const uint8_t *mac, const char *detec
 
   memcpy(pendingMac, mac, 6);
   pendingPairingNonce = nonce;
-  pendingPairingAck = false;
 
   if (detectedModelName != NULL && strlen(detectedModelName) > 0) {
     strncpy(pendingModelName, detectedModelName, MAX_NAME_LEN - 1);

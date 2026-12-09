@@ -48,6 +48,7 @@ typedef struct {
     grow_dsc_t * grow_dsc;
     uint32_t grow_item_cnt;
     uint32_t grow_dsc_calc : 1;
+    uint32_t grow_alloc_failed : 1;
 } track_t;
 
 /**********************
@@ -282,6 +283,11 @@ static void flex_update(lv_obj_t * cont, void * user_data)
         t.grow_dsc_calc = 1;
         /*Search the first item of the next row*/
         next_track_first_item = find_track_end(cont, &f, track_first_item, max_main_size, item_gap, &t);
+        if(t.grow_alloc_failed) {
+            LV_LOG_ERROR("Unable to allocate flex layout descriptors");
+            lv_free(t.grow_dsc);
+            return;
+        }
 
         if(rtl && !f.row) {
             *cross_pos -= t.track_cross_size;
@@ -346,6 +352,7 @@ static int32_t find_track_end(lv_obj_t * cont, flex_t * f, int32_t item_start_id
     t->track_fix_main_size = 0;
     t->track_grow_min_size = 0;
     t->grow_item_cnt = 0;
+    t->grow_alloc_failed = 0;
     t->track_cross_size = 0;
     t->item_cnt = 0;
     t->grow_dsc = NULL;
@@ -380,8 +387,10 @@ static int32_t find_track_end(lv_obj_t * cont, flex_t * f, int32_t item_start_id
                 if(t->grow_dsc_calc) {
                     grow_dsc_t * new_dsc = lv_realloc(t->grow_dsc, sizeof(grow_dsc_t) * (t->grow_item_cnt));
                     LV_ASSERT_MALLOC(new_dsc);
-                    if(new_dsc == NULL)
+                    if(new_dsc == NULL) {
+                        t->grow_alloc_failed = 1;
                         return item_id;
+                    }
 
                     int32_t max_size = f->row ? lv_obj_calc_dynamic_width(item, LV_STYLE_MAX_WIDTH)
                                        : lv_obj_calc_dynamic_height(item, LV_STYLE_MAX_HEIGHT);

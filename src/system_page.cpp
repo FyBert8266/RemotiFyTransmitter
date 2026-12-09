@@ -37,6 +37,9 @@ static lv_obj_t *sw_audio_filter = NULL;
 static lv_obj_t *lbl_audio_settings_status = NULL;
 static lv_obj_t *lbl_info_heap = NULL;
 static lv_obj_t *lbl_info_vram = NULL;
+static lv_obj_t *system_subtabs[6] = {};
+static int active_system_subtab = -1;
+static char sender_name_draft[sizeof(sysCalibration.senderName)] = {};
 
 static int active_cal_axis_idx = 0;  
 static bool is_auto_dimmed = false;  
@@ -58,12 +61,12 @@ static void print_vram_status(const char *tag);
 static void sender_name_save_cb(lv_event_t *e);
 static void sender_name_ta_event_cb(lv_event_t *e);
 
-void build_calib_subtab(lv_obj_t *parent_side_tabview);
-void build_audio_subtab(lv_obj_t *parent_side_tabview);
-void build_brightness_subtab(lv_obj_t *parent_side_tabview);
-void build_channel_names_subtab(lv_obj_t *parent_side_tabview);
-void build_system_info_subtab(lv_obj_t *parent_side_tabview);
-void build_sender_name_subtab(lv_obj_t *parent_side_tabview);
+static void build_calib_subtab(lv_obj_t *tab);
+static void build_audio_subtab(lv_obj_t *tab);
+static void build_brightness_subtab(lv_obj_t *tab);
+static void build_channel_names_subtab(lv_obj_t *tab);
+static void build_system_info_subtab(lv_obj_t *tab);
+static void build_sender_name_subtab(lv_obj_t *tab);
 #pragma endregion
 
 #pragma region INTERNAL_HELPERS
@@ -71,8 +74,9 @@ static void print_vram_status(const char *tag) {
   if (SerialInterface::isModuleEnabled(SerialInterface::Module::Memory)) {
   lv_mem_monitor_t mon;
   lv_mem_monitor(&mon);
-  SerialInterface::printDebug(SerialInterface::Module::Memory, "[VRAM DIAGNOSE] [%s] Auslastung: %d%% | Frei: %zu Bytes | Fragmentation: %d%%\n", 
-                tag, (int)mon.used_pct, mon.free_size, (int)mon.frag_pct);
+  SerialInterface::printDebug(SerialInterface::Module::Memory, "[VRAM DIAGNOSE] [%s] Auslastung: %d%% | Frei: %zu Bytes | Groesster Block: %zu Bytes | Fragmentierung: %d%%\n",
+                tag, (int)mon.used_pct, mon.free_size,
+                mon.free_biggest_size, (int)mon.frag_pct);
   }
 }
 
@@ -118,6 +122,57 @@ static void set_audio_settings_status(bool saved) {
 #pragma endregion
 
 #pragma region PAGE_BUILDERS
+static void cleanup_system_subtab(void) {
+  if (ta_sender_name && lv_obj_is_valid(ta_sender_name)) {
+    snprintf(sender_name_draft, sizeof(sender_name_draft), "%s",
+             lv_textarea_get_text(ta_sender_name));
+  }
+  if (kb_sender_name && lv_obj_is_valid(kb_sender_name)) {
+    lv_obj_delete(kb_sender_name);
+  }
+  kb_sender_name = NULL;
+  if (active_system_subtab >= 0 && active_system_subtab < 6 &&
+      system_subtabs[active_system_subtab] &&
+      lv_obj_is_valid(system_subtabs[active_system_subtab])) {
+    lv_obj_clean(system_subtabs[active_system_subtab]);
+  }
+  ta_sender_name = NULL;
+  dd_cal_axis = NULL;
+  lbl_cal_raw_val = NULL;
+  lbl_cal_min_val = NULL;
+  lbl_cal_center_val = NULL;
+  lbl_cal_max_val = NULL;
+  slider_brightness = NULL;
+  lbl_brightness_val = NULL;
+  sw_auto_dim = NULL;
+  slider_volume = NULL;
+  lbl_volume_val = NULL;
+  sw_audio_filter = NULL;
+  lbl_audio_settings_status = NULL;
+  lbl_info_heap = NULL;
+  lbl_info_vram = NULL;
+  active_system_subtab = -1;
+}
+
+static void select_system_subtab(uint32_t index) {
+  if (index >= 6 || static_cast<int>(index) == active_system_subtab) return;
+  cleanup_system_subtab();
+  active_system_subtab = static_cast<int>(index);
+  lv_obj_t *tab = system_subtabs[index];
+  if (index == 0) build_calib_subtab(tab);
+  else if (index == 1) build_audio_subtab(tab);
+  else if (index == 2) build_brightness_subtab(tab);
+  else if (index == 3) build_channel_names_subtab(tab);
+  else if (index == 4) build_sender_name_subtab(tab);
+  else build_system_info_subtab(tab);
+  print_vram_status("SYSTEM_SUBTAB");
+}
+
+static void system_subtab_changed_cb(lv_event_t *e) {
+  lv_obj_t *tabview = static_cast<lv_obj_t *>(lv_event_get_target(e));
+  select_system_subtab(lv_tabview_get_tab_active(tabview));
+}
+
 void build_system_page(lv_obj_t *parent_tab) {
   tab_system = parent_tab;
   lv_obj_set_scrollable(tab_system, false);
@@ -138,18 +193,23 @@ void build_system_page(lv_obj_t *parent_tab) {
   lv_obj_set_style_pad_all(tabview_content, 0, 0);
   lv_obj_set_style_border_width(tabview_content, 0, 0);
 
-  build_calib_subtab(tabview_sys);
-  build_audio_subtab(tabview_sys);
-  build_brightness_subtab(tabview_sys);
-  build_channel_names_subtab(tabview_sys);
-  build_sender_name_subtab(tabview_sys);
-  build_system_info_subtab(tabview_sys);
+  const char *names[] = {"Kalibrierung", "Audio", "Helligkeit",
+                         "Kanalnamen", "Sender-Name", "System-Info"};
+  for (int i = 0; i < 6; ++i) {
+    system_subtabs[i] = lv_tabview_add_tab(tabview_sys, names[i]);
+  }
+  snprintf(sender_name_draft, sizeof(sender_name_draft), "%s",
+           sysCalibration.senderName[0] ? sysCalibration.senderName
+                                        : "RemotiFySender");
+  active_system_subtab = -1;
+  lv_obj_add_event_cb(tabview_sys, system_subtab_changed_cb,
+                      LV_EVENT_VALUE_CHANGED, NULL);
+  select_system_subtab(0);
 
   print_vram_status("BUILD_SYSTEM_PAGE");
 }
 
-void build_calib_subtab(lv_obj_t *parent_side_tabview) {
-  lv_obj_t *tab_cal_analog = lv_tabview_add_tab(parent_side_tabview, "Kalibrierung");
+static void build_calib_subtab(lv_obj_t *tab_cal_analog) {
   lv_obj_set_style_pad_all(tab_cal_analog, 4, 0);
   lv_obj_set_style_border_width(tab_cal_analog, 0, 0);
   lv_obj_set_scrollable(tab_cal_analog, false);
@@ -250,8 +310,7 @@ void build_calib_subtab(lv_obj_t *parent_side_tabview) {
   lv_obj_center(lbl_breset);
 }
 
-void build_audio_subtab(lv_obj_t *parent_side_tabview) {
-  lv_obj_t *tab_audio = lv_tabview_add_tab(parent_side_tabview, "Audio");
+static void build_audio_subtab(lv_obj_t *tab_audio) {
   lv_obj_set_style_pad_all(tab_audio, 2, 0);
   lv_obj_set_scrollable(tab_audio, false);
 
@@ -324,8 +383,7 @@ void build_audio_subtab(lv_obj_t *parent_side_tabview) {
                              &lv_font_montserrat_10, 0);
 }
 
-void build_brightness_subtab(lv_obj_t *parent_side_tabview) {
-  lv_obj_t *tab_bright = lv_tabview_add_tab(parent_side_tabview, "Helligkeit");
+static void build_brightness_subtab(lv_obj_t *tab_bright) {
   lv_obj_set_flex_flow(tab_bright, LV_FLEX_FLOW_COLUMN);
   lv_obj_set_style_pad_all(tab_bright, 8, 0);
   lv_obj_set_style_pad_row(tab_bright, 10, 0);
@@ -382,8 +440,7 @@ void build_brightness_subtab(lv_obj_t *parent_side_tabview) {
  * @brief Baut den scrollbaren Subtab "Kanalnamen" mit Erlaeuterungen zu den Kanal-Schluesselwoertern auf.
  * @param parent_side_tabview Uebergeordneter Tabview-Container.
  */
-void build_channel_names_subtab(lv_obj_t *parent_side_tabview) {
-  lv_obj_t *tab_names = lv_tabview_add_tab(parent_side_tabview, "Kanalnamen");
+static void build_channel_names_subtab(lv_obj_t *tab_names) {
   lv_obj_set_flex_flow(tab_names, LV_FLEX_FLOW_COLUMN);
   lv_obj_set_style_pad_all(tab_names, 8, 0);
   lv_obj_set_style_pad_row(tab_names, 8, 0);
@@ -420,8 +477,7 @@ void build_channel_names_subtab(lv_obj_t *parent_side_tabview) {
   lv_label_set_long_mode(lbl_keys, LV_LABEL_LONG_WRAP);
 }
 
-void build_sender_name_subtab(lv_obj_t *parent_side_tabview) {
-  lv_obj_t *tab_name = lv_tabview_add_tab(parent_side_tabview, "Sender-Name");
+static void build_sender_name_subtab(lv_obj_t *tab_name) {
   lv_obj_set_flex_flow(tab_name, LV_FLEX_FLOW_COLUMN);
   lv_obj_set_style_pad_all(tab_name, 8, 0);
   lv_obj_set_style_pad_row(tab_name, 10, 0);
@@ -441,11 +497,7 @@ void build_sender_name_subtab(lv_obj_t *parent_side_tabview) {
   lv_obj_add_event_cb(ta_sender_name, sender_name_ta_event_cb, LV_EVENT_FOCUSED, NULL);
   
   // Aktuellen Namen aus System-Config laden (mit Fallback)
-  if (strlen(sysCalibration.senderName) > 0) {
-    lv_textarea_set_text(ta_sender_name, sysCalibration.senderName);
-  } else {
-    lv_textarea_set_text(ta_sender_name, "RemotiFySender");
-  }
+  lv_textarea_set_text(ta_sender_name, sender_name_draft);
 
   // Speicher-Button fÃ¼r den Namen
   lv_obj_t *btn_save_name = lv_button_create(tab_name);
@@ -458,8 +510,7 @@ void build_sender_name_subtab(lv_obj_t *parent_side_tabview) {
   lv_obj_center(lbl_btn);
 }
 
-void build_system_info_subtab(lv_obj_t *parent_side_tabview) {
-  lv_obj_t *tab_info = lv_tabview_add_tab(parent_side_tabview, "System-Info");
+static void build_system_info_subtab(lv_obj_t *tab_info) {
   lv_obj_set_flex_flow(tab_info, LV_FLEX_FLOW_COLUMN);
   lv_obj_set_style_pad_all(tab_info, 8, 0);
   lv_obj_set_scrollable(tab_info, false);
@@ -652,14 +703,12 @@ static void audio_feedback_slider_cb(lv_event_t *e) {
 }
 
 void cleanup_system_page(void) {
-  if (kb_sender_name && lv_obj_is_valid(kb_sender_name)) {
-    lv_obj_delete(kb_sender_name);
-    kb_sender_name = NULL;
-  }
+  cleanup_system_subtab();
   if (tab_system && lv_obj_is_valid(tab_system)) {
     lv_obj_clean(tab_system);
   }
   tab_system = NULL;
+  for (lv_obj_t *&subtab : system_subtabs) subtab = NULL;
   dd_cal_axis = NULL;
   lbl_cal_raw_val = NULL;
   lbl_cal_min_val = NULL;
@@ -694,6 +743,19 @@ void notify_user_touch_activity(void) {
   }
 }
 
+void update_system_auto_dimming(void) {
+  if (sysCalibration.autoDimEnabled && !is_auto_dimmed) {
+    unsigned long inactive_duration = millis() - last_touch_time;
+    if (inactive_duration > 0 && inactive_duration > 30000) {
+      set_display_brightness(15);
+      is_auto_dimmed = true;
+      if (SerialInterface::isModuleEnabled(SerialInterface::Module::System)) {
+        SerialInterface::printSystem("[DEBUG] Auto-Dimming aktiv: Display auf 15%% gedimmt.");
+      }
+    }
+  }
+}
+
 void update_system_page_ui(void) {
   if (lbl_cal_raw_val && lv_obj_is_valid(lbl_cal_raw_val)) {
     int16_t raw_val = read_hardware_raw(get_analog_axis_hardware_id(active_cal_axis_idx));
@@ -706,23 +768,12 @@ void update_system_page_ui(void) {
   }
 
   if (lbl_info_vram && lv_obj_is_valid(lbl_info_vram)) {
-  if (SerialInterface::isModuleEnabled(SerialInterface::Module::Memory)) {
-    lv_mem_monitor_t mon;
-    lv_mem_monitor(&mon);
-    lv_label_set_text_fmt(lbl_info_vram, "LVGL VRAM Auslastung: %d%% (Frei: %u Bytes)", (int)mon.used_pct, (unsigned int)mon.free_size);
-  } else {
-    lv_label_set_text(lbl_info_vram, "LVGL VRAM Diagnostik inaktiv");
-  }
-  }
-
-  if (sysCalibration.autoDimEnabled && !is_auto_dimmed) {
-    unsigned long inactive_duration = millis() - last_touch_time;
-    if (inactive_duration > 0 && inactive_duration > 30000) {
-      set_display_brightness(15);
-      is_auto_dimmed = true;
-  if (SerialInterface::isModuleEnabled(SerialInterface::Module::System)) {
-      SerialInterface::printSystem("[DEBUG] Auto-Dimming aktiv: Display auf 15%% gedimmt.");
-  }
+    if (SerialInterface::isModuleEnabled(SerialInterface::Module::Memory)) {
+      lv_mem_monitor_t mon;
+      lv_mem_monitor(&mon);
+      lv_label_set_text_fmt(lbl_info_vram, "LVGL VRAM Auslastung: %d%% (Frei: %u Bytes)", (int)mon.used_pct, (unsigned int)mon.free_size);
+    } else {
+      lv_label_set_text(lbl_info_vram, "LVGL VRAM Diagnostik inaktiv");
     }
   }
 }

@@ -22,9 +22,14 @@ void build_system_page(lv_obj_t *parent_tab);
 void cleanup_system_page(void);
 
 /**
- * @brief Aktualisiert dynamische Live-Werte (Achsen, VRAM, Heap, Auto-Dimming) im Hintergrund.
+ * @brief Aktualisiert dynamische Live-Werte (Achsen, VRAM, Heap) im Hintergrund - nur wenn System-Tab aktiv ist.
  */
 void update_system_page_ui(void);
+
+/**
+ * @brief Aktualisiert das Auto-Dimming Timeout - wird immer aufgerufen, unabhängig vom aktiven Tab.
+ */
+void update_system_auto_dimming(void);
 
 /**
  * @brief Meldet eine Benutzerberuehrung und hebt ein aktives Auto-Dimming sofort auf (tab-unabhaengig).

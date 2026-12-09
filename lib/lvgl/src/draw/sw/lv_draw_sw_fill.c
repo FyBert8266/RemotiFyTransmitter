@@ -83,7 +83,15 @@ void lv_draw_sw_fill(lv_draw_task_t * t, lv_draw_fill_dsc_t * dsc, const lv_area
     void * mask_list[2] = {NULL, NULL};
     if(rout > 0) {
         mask_buf = lv_malloc(clipped_w);
-        lv_draw_sw_mask_radius_init(&mask_rout_param, &bg_coords, rout, false);
+        if(mask_buf == NULL) {
+            LV_LOG_ERROR("Unable to allocate rectangle mask (%" LV_PRId32 " bytes)", clipped_w);
+            return;
+        }
+        if(lv_draw_sw_mask_radius_init(&mask_rout_param, &bg_coords, rout, false) != LV_RESULT_OK) {
+            lv_free(mask_buf);
+            LV_LOG_ERROR("Unable to initialize rectangle radius mask");
+            return;
+        }
         mask_list[0] = &mask_rout_param;
     }
 

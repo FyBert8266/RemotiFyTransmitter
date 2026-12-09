@@ -1,9 +1,8 @@
 /**
  * @file espnow_comm.cpp
  * @version 1.4.6
- * @brief ESP-NOW Kommunikation, Chunk-basiertes Senden (sendModelConfig), Empfang von MSG_TYPE_CONFIG_DATA
- *        in den globalen Puffer pendingIncomingConfig, Modellnamen-Synchronisation fuer Top-Bar,
- *        Dashboard-Neuaufbau bei Modellwechsel, Offline-Erkennung (>2s), Top-Bar und Debugging.
+ * @brief ESP-NOW Kommunikation, Modelltransfer, sitzungsunabhaengige Verfuegbarkeit,
+ *        Top-Bar und Dashboard-Neuaufbau bei Modellwechsel.
  * @Version_info v1.4.6: Verarbeitung von pendingIncomingConfig (handle_received_config_logic) aus
  *               onDataReceive() entkoppelt (process_pending_received_config() im Haupt-Loop via
  *               update_async_model_config_sender()); alle bestehenden Zeilen und Debug-BlÃ¶cke erhalten.
@@ -107,6 +106,9 @@ static bool pendingRemotifyModelCompatible = false;
 static bool pendingRemotifyModelIsInitial = false;
 static uint8_t pendingRemotifyModelMac[6] = {0};
 static uint32_t remotifySession = 0;
+static uint8_t localStationMac[6] = {};
+static bool localStationMacValid = false;
+static portMUX_TYPE availabilityMux = portMUX_INITIALIZER_UNLOCKED;
 static uint32_t remotifyControlSequence = 0;
 static unsigned long remotifyModelRequestMs = 0;
 static uint8_t remotifyModelRequestRetries = 0;
@@ -993,6 +995,32 @@ static void onDataReceive(const uint8_t *macAddr, const uint8_t *incomingData, i
   }
 
   if (frameHeader.type ==
+      static_cast<uint8_t>(remotify::MessageType::Availability)) {
+    if (frameHeader.session != 0 || frameHeader.transaction != 0 ||
+        frameHeader.payloadLength != remotify::kAvailabilityPayloadSize ||
+        !framePayload || memcmp(framePayload, macAddr, 6) != 0 ||
+        (framePayload[6] & ~(remotify::kAvailabilityOccupied |
+                             remotify::kAvailabilityReserved)) != 0) {
+      return;
+    }
+    const bool occupiedByOther =
+        (framePayload[6] & remotify::kAvailabilityOccupied) &&
+        (!localStationMacValid ||
+         memcmp(framePayload + 7, localStationMac, 6) != 0);
+    const bool reservedByOther =
+        (framePayload[6] & remotify::kAvailabilityReserved) &&
+        (!localStationMacValid ||
+         memcmp(framePayload + 13, localStationMac, 6) != 0);
+    portENTER_CRITICAL(&availabilityMux);
+    pairedModels[senderIndex].isOccupiedByOther =
+        occupiedByOther || reservedByOther;
+    pairedModels[senderIndex].lastAvailabilityTime = millis();
+    pairedModels[senderIndex].hasAvailability = true;
+    portEXIT_CRITICAL(&availabilityMux);
+    return;
+  }
+
+  if (frameHeader.type ==
           static_cast<uint8_t>(remotify::MessageType::ModelPatchStatus) ||
       frameHeader.type ==
           static_cast<uint8_t>(remotify::MessageType::ModelLockStatus) ||
@@ -1443,11 +1471,15 @@ void init_espnow_comm(void) {
 
   WiFi.mode(WIFI_STA);
   esp_wifi_set_channel(1, WIFI_SECOND_CHAN_NONE);
+  localStationMacValid = esp_wifi_get_mac(WIFI_IF_STA, localStationMac) == ESP_OK;
+  if (!localStationMacValid) {
+    SerialInterface::printError("[ESP-NOW] Eigene MAC-Adresse nicht verfuegbar; belegte Modelle gelten als BUSY.");
+  }
 
   if (esp_now_init() != ESP_OK) {
-  if (SerialInterface::isModuleEnabled(SerialInterface::Module::EspNow)) {
-    SerialInterface::printError("[ESP-NOW] Fehler bei der Initialisierung von ESP-NOW!");
-  }
+    if (SerialInterface::isModuleEnabled(SerialInterface::Module::EspNow)) {
+      SerialInterface::printError("[ESP-NOW] Fehler bei der Initialisierung von ESP-NOW!");
+    }
     return;
   }
 
@@ -1458,7 +1490,7 @@ void init_espnow_comm(void) {
   esp_now_register_recv_cb(onDataReceive);
   esp_now_register_send_cb(onDataSent);
   if (SerialInterface::isModuleEnabled(SerialInterface::Module::EspNow)) {
-  SerialInterface::printDebug(SerialInterface::Module::EspNow, "[ESP-NOW] Kommunikationsmodul erfolgreich initialisiert.");
+    SerialInterface::printDebug(SerialInterface::Module::EspNow, "[ESP-NOW] Kommunikationsmodul erfolgreich initialisiert.");
   }
 }
 
@@ -1696,7 +1728,7 @@ void multi_model_btn_cb(lv_event_t *e) {
 }
 
 /**
- * @brief Aktualisiert die Top-Bar dynamisch mit Sitzungs-Filter und Offline-Erkennung.
+ * @brief Zeigt bis zu fuenf nach Prioritaet sortierte Modelle mit aktuellem Status.
  * @param parent_cont Zeiger auf den uebergeordneten Container der Top-Bar.
  */
 void update_top_bar_ui(lv_obj_t *parent_cont) {
@@ -1731,17 +1763,20 @@ void update_top_bar_ui(lv_obj_t *parent_cont) {
   int activeIndices[MAX_PAIRED_MODELS];
   int activeCount = 0;
   if (SerialInterface::isModuleEnabled(SerialInterface::Module::UI)) {
-  SerialInterface::printDebug(SerialInterface::Module::UI, "[TOP-BAR DEBUG] === Telemetrie-Zeitstempel Status (Count: %d) ===", pairedModelCount);
-  unsigned long current_ms = millis();
+  SerialInterface::printDebug(SerialInterface::Module::UI, "[TOP-BAR DEBUG] === Verfuegbarkeit (Count: %d) ===", pairedModelCount);
   for (int i = 0; i < MAX_PAIRED_MODELS; i++) {
     if (pairedModels[i].isPaired) {
-      unsigned long age = (pairedModels[i].lastTelemetryTime > 0) ? (current_ms - pairedModels[i].lastTelemetryTime) : 0;
-      SerialInterface::printDebug(SerialInterface::Module::UI, "[TOP-BAR DEBUG] [%d] '%s' | lastTime: %lu (Alter: %lu ms) | isOccupied: %s",
+      portENTER_CRITICAL(&availabilityMux);
+      const bool seen = pairedModels[i].hasAvailability;
+      const unsigned long age = millis() - pairedModels[i].lastAvailabilityTime;
+      const bool busy = pairedModels[i].isOccupiedByOther;
+      portEXIT_CRITICAL(&availabilityMux);
+      SerialInterface::printDebug(SerialInterface::Module::UI, "[TOP-BAR DEBUG] [%d] '%s' | Status empfangen: %s | Alter: %lu ms | BUSY: %s",
                                    i,
                                    get_display_model_name(i),
-                                   pairedModels[i].lastTelemetryTime,
-                                   age,
-                                   pairedModels[i].isOccupiedByOther ? "JA" : "NEIN");
+                                   seen ? "JA" : "NEIN",
+                                   seen ? age : 0,
+                                   busy ? "JA" : "NEIN");
     }
   }
   }
@@ -1749,7 +1784,11 @@ void update_top_bar_ui(lv_obj_t *parent_cont) {
   for (int i = 0; i < MAX_PAIRED_MODELS; i++) {
     if (!pairedModels[i].isPaired) continue;
 
-    if (pairedModels[i].lastTelemetryTime > 0) {
+    portENTER_CRITICAL(&availabilityMux);
+    const bool available = pairedModels[i].hasAvailability &&
+        millis() - pairedModels[i].lastAvailabilityTime <= 2000U;
+    portEXIT_CRITICAL(&availabilityMux);
+    if (available) {
       activeIndices[activeCount++] = i;
     }
   }
@@ -1788,14 +1827,18 @@ void update_top_bar_ui(lv_obj_t *parent_cont) {
         char buf[64];
         const char *dispName = get_display_model_name(modelIdx);
 
-        bool isOffline = (millis() - pairedModels[modelIdx].lastTelemetryTime > 2000);
+        portENTER_CRITICAL(&availabilityMux);
+        const bool occupiedByOther = pairedModels[modelIdx].isOccupiedByOther;
+        portEXIT_CRITICAL(&availabilityMux);
 
-        if (isOffline) {
-          snprintf(buf, sizeof(buf), "%s (OFFLINE)", dispName);
-          lv_obj_set_style_bg_color(model_btn_array[slot], lv_palette_main(LV_PALETTE_RED), 0);
+        if (occupiedByOther) {
+          snprintf(buf, sizeof(buf), "%s (BUSY)", dispName);
+          lv_obj_set_style_bg_color(model_btn_array[slot], lv_palette_main(LV_PALETTE_ORANGE), 0);
         } else if (modelIdx == activeModelIndex) {
           int8_t rssi = pairedModels[modelIdx].telemetry.rssi;
-          if (rssi > -127 && rssi <= 0) {
+          if (pairedModels[modelIdx].hasTelemetry &&
+              millis() - pairedModels[modelIdx].lastTelemetryTime <= 2000U &&
+              rssi > -127 && rssi < 0) {
             snprintf(buf, sizeof(buf), "%s (%d dBm)", dispName, rssi);
             if (rssi >= -55) {
               lv_obj_set_style_bg_color(model_btn_array[slot], lv_palette_main(LV_PALETTE_GREEN), 0);
@@ -1810,9 +1853,6 @@ void update_top_bar_ui(lv_obj_t *parent_cont) {
             snprintf(buf, sizeof(buf), "%s (RSSI --)", dispName);
             lv_obj_set_style_bg_color(model_btn_array[slot], lv_palette_main(LV_PALETTE_GREY), 0);
           }
-        } else if (pairedModels[modelIdx].isOccupiedByOther) {
-          snprintf(buf, sizeof(buf), "%s (%s)", dispName, pairedModels[modelIdx].occupantTransmitterName);
-          lv_obj_set_style_bg_color(model_btn_array[slot], lv_palette_main(LV_PALETTE_ORANGE), 0);
         } else {
           snprintf(buf, sizeof(buf), "%s (IDLE)", dispName);
           lv_obj_set_style_bg_color(model_btn_array[slot], lv_palette_main(LV_PALETTE_GREY), 0);

@@ -169,6 +169,8 @@ struct PairedModelInfo {
   TelemetryMessage telemetry;
   bool hasTelemetry;
   unsigned long lastTelemetryTime;
+  bool hasAvailability;
+  unsigned long lastAvailabilityTime;
 };
 
 struct __attribute__((packed)) ESPNowTransferMessage {

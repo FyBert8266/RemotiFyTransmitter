@@ -15,6 +15,10 @@
 // Hauptfunktion zum Oeffnen der Detailseite eines Kanals
 void open_channel_config_page(int channel_idx);
 void update_channel_config_ui(void);
+/** Frees the channel editor and its screen-level keyboard, if present. */
+void cleanup_channel_config_page(void);
+/** Frees the shared profile text-entry keyboard, if present. */
+void cleanup_channel_keyboard(void);
 
 // Globale Steuerungsvariablen (extern deklariert)
 extern int active_channel_idx;

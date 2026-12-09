@@ -61,6 +61,11 @@ lv_chart_series_t *ser_battery = NULL;
 unsigned long last_touch_time = 0;
 static bool touch_was_active = false;
 
+static void lvgl_log_cb(lv_log_level_t level, const char *message) {
+  (void)level;
+  SerialInterface::printError("[LVGL] %s", message);
+}
+
 // ============================================================
 // DISPLAY & TOUCH CALLBACKS
 // ============================================================
@@ -108,8 +113,9 @@ void print_memory_status(const char *tag) {
   SerialInterface::printDebug(SerialInterface::Module::Memory, "[MEM DIAGNOSE] [%s] Freier Heap: %u Bytes\n", tag, free_heap);
   lv_mem_monitor_t mon;
   lv_mem_monitor(&mon);
-  SerialInterface::printDebug(SerialInterface::Module::Memory, "[VRAM DIAGNOSE] [%s] Speicherauslastung: %d%% | Frei: %d Bytes\n",
-                tag, (int)mon.used_pct, (int)mon.free_size);
+  SerialInterface::printDebug(SerialInterface::Module::Memory, "[VRAM DIAGNOSE] [%s] Speicherauslastung: %d%% | Frei: %u Bytes | Groesster Block: %u Bytes | Fragmentierung: %d%%\n",
+                tag, (int)mon.used_pct, (unsigned int)mon.free_size,
+                (unsigned int)mon.free_biggest_size, (int)mon.frag_pct);
   }
 }
 
@@ -132,6 +138,7 @@ static void tabview_event_cb(lv_event_t *e) {
       else if (last_active_idx == 3) cleanup_channel_list_page();
       else if (last_active_idx == 4) cleanup_system_page();
     }
+    print_memory_status("Tab Cleanup");
 
     if (active_idx == 0) build_dashboard_tab(tab_dashboard);
     else if (active_idx == 1) build_battery_tab(tab_battery);
@@ -140,6 +147,7 @@ static void tabview_event_cb(lv_event_t *e) {
     else if (active_idx == 4) build_system_page(tab_system);
 
     last_active_idx = (int32_t)active_idx;
+    print_memory_status("Tab Aufbau");
   }
 }
 
@@ -193,6 +201,7 @@ void setup() {
   tft.setTouch(calData);
 
   lv_init();
+  lv_log_register_print_cb(lvgl_log_cb);
   lv_display_t *disp = lv_display_create(SCREEN_WIDTH, SCREEN_HEIGHT);
   lv_color_t *buf = (lv_color_t *)malloc(SCREEN_WIDTH * 40 * sizeof(lv_color_t));
   if (buf != NULL) {
@@ -273,11 +282,16 @@ void loop() {
     lastUiUpdate = millis();
     update_channel_config_ui();
 
-    // Wenn die Modelle-Seite gerade offen ist oder im Hintergrund aktiv, Countdown/Status aktualisieren
+    // Auto-Dimming-Timeout wird IMMER aktualisiert (Tab-unabhängig)
+    update_system_auto_dimming();
+
+    // UI-Updates nur für den aktuell aktiven Tab
     update_models_page_ui();
-    update_system_page_ui();
     if (last_active_idx == 0) {
       update_dashboard_ui();
+    }
+    if (last_active_idx == 4) {
+      update_system_page_ui();
     }
     update_battery_ui();
     update_model_page_ui();

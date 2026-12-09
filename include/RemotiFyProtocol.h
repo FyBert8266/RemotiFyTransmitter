@@ -38,11 +38,16 @@ enum class MessageType : uint8_t {
   ControlReady = 0x21,
   LiveControl = 0x30,
   Telemetry = 0x31,
+  Availability = 0x32,
   ModelLock = 0x40,
   ModelLockStatus = 0x41,
   ModelReserve = 0x42,
   ModelReserveStatus = 0x43,
 };
+
+static constexpr size_t kAvailabilityPayloadSize = 19;
+static constexpr uint8_t kAvailabilityOccupied = 0x01;
+static constexpr uint8_t kAvailabilityReserved = 0x02;
 
 enum class GearboxMode : uint8_t {
   Auto = 0,

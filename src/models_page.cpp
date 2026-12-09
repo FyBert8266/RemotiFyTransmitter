@@ -35,6 +35,9 @@ static lv_obj_t *btn_model_access = NULL;
 static lv_obj_t *remotify_access_popup = NULL;
 static lv_obj_t *remotify_access_status = NULL;
 static lv_obj_t *remotify_editor = NULL;
+static lv_obj_t *remotify_editor_tabview = NULL;
+static lv_obj_t *remotify_editor_tab_model = NULL;
+static lv_obj_t *remotify_editor_tab_channels = NULL;
 static lv_obj_t *remotify_editor_summary = NULL;
 static lv_obj_t *remotify_editor_channel = NULL;
 static lv_obj_t *remotify_editor_field = NULL;
@@ -481,6 +484,9 @@ static void remotify_editor_close_cb(lv_event_t *e) {
     lv_obj_delete(remotify_editor);
   }
   remotify_editor = NULL;
+  remotify_editor_tabview = NULL;
+  remotify_editor_tab_model = NULL;
+  remotify_editor_tab_channels = NULL;
   remotify_editor_summary = NULL;
   remotify_editor_channel = NULL;
   remotify_editor_field = NULL;
@@ -791,31 +797,86 @@ static void remotify_edit_model_btn_cb(lv_event_t *e) {
   remotifyEditorLocalMacValid =
       esp_wifi_get_mac(WIFI_IF_STA, remotifyEditorLocalMac) == ESP_OK;
   remotifyEditorDisplayedResult = getLastRemotifyOperationResult();
+
+  // Create main editor window (larger for better UX)
   remotify_editor = lv_obj_create(lv_screen_active());
-  lv_obj_set_size(remotify_editor, 440, 300);
+  lv_obj_set_size(remotify_editor, 540, 450);
   lv_obj_center(remotify_editor);
   lv_obj_set_flex_flow(remotify_editor, LV_FLEX_FLOW_COLUMN);
-  lv_obj_set_style_pad_all(remotify_editor, 5, 0);
-  lv_obj_set_style_pad_row(remotify_editor, 3, 0);
+  lv_obj_set_style_pad_all(remotify_editor, 6, 0);
+  lv_obj_set_style_pad_row(remotify_editor, 4, 0);
   lv_obj_set_style_bg_color(remotify_editor, lv_color_hex(0x171717), 0);
   lv_obj_set_style_border_width(remotify_editor, 2, 0);
   lv_obj_set_style_border_color(remotify_editor,
                                 lv_palette_main(LV_PALETTE_BLUE), 0);
 
+  // Title
   lv_obj_t *title = lv_label_create(remotify_editor);
-  lv_label_set_text(title, "Modelldefinition - OTA");
+  lv_label_set_text(title, "Modelldefinition");
   lv_obj_set_style_text_color(title, lv_color_white(), 0);
 
-  lv_obj_t *summaryContainer = lv_obj_create(remotify_editor);
+  // Create tabview with 2 tabs: "Modell" and "Kanäle"
+  remotify_editor_tabview = lv_tabview_create(remotify_editor);
+  lv_obj_set_scrollable(lv_tabview_get_content(remotify_editor_tabview), false);
+  lv_obj_set_size(remotify_editor_tabview, LV_PCT(100), LV_PCT(100));
+  lv_tabview_set_tab_bar_position(remotify_editor_tabview, LV_DIR_TOP);
+
+  // TAB 1: Modell-Info (Modelname, Failsafe, Access buttons, Summary)
+  remotify_editor_tab_model = lv_tabview_add_tab(remotify_editor_tabview, "Info");
+  lv_obj_set_flex_flow(remotify_editor_tab_model, LV_FLEX_FLOW_COLUMN);
+  lv_obj_set_style_pad_all(remotify_editor_tab_model, 6, 0);
+  lv_obj_set_style_pad_row(remotify_editor_tab_model, 4, 0);
+
+  // Summary box
+  lv_obj_t *summaryContainer = lv_obj_create(remotify_editor_tab_model);
   lv_obj_set_width(summaryContainer, LV_PCT(100));
-  lv_obj_set_height(summaryContainer, 65);
+  lv_obj_set_height(summaryContainer, 70);
   lv_obj_set_scroll_dir(summaryContainer, LV_DIR_VER);
-  lv_obj_set_style_pad_all(summaryContainer, 2, 0);
+  lv_obj_set_style_pad_all(summaryContainer, 4, 0);
+  lv_obj_set_style_bg_color(summaryContainer, lv_color_hex(0x0a0a0a), 0);
+  lv_obj_set_style_border_width(summaryContainer, 1, 0);
+  lv_obj_set_style_border_color(summaryContainer, lv_palette_darken(LV_PALETTE_BLUE, 2), 0);
+  
   remotify_editor_summary = lv_label_create(summaryContainer);
   lv_obj_set_width(remotify_editor_summary, LV_PCT(100));
   lv_obj_set_style_text_font(remotify_editor_summary, &lv_font_montserrat_10, 0);
 
-  remotify_editor_channel = lv_dropdown_create(remotify_editor);
+  // Access buttons container
+  lv_obj_t *access_container = lv_obj_create(remotify_editor_tab_model);
+  lv_obj_set_width(access_container, LV_PCT(100));
+  lv_obj_set_height(access_container, 40);
+  lv_obj_set_flex_flow(access_container, LV_FLEX_FLOW_ROW);
+  lv_obj_set_flex_align(access_container, LV_FLEX_ALIGN_SPACE_EVENLY, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+  lv_obj_set_style_pad_all(access_container, 2, 0);
+  lv_obj_set_style_border_width(access_container, 0, 0);
+  lv_obj_set_style_bg_opa(access_container, LV_OPA_TRANSP, 0);
+
+  remotify_editor_lock_button = lv_button_create(access_container);
+  lv_obj_set_size(remotify_editor_lock_button, 140, 32);
+  lv_obj_add_event_cb(remotify_editor_lock_button, remotify_editor_access_cb,
+                      LV_EVENT_CLICKED, NULL);
+  lv_label_set_text(lv_label_create(remotify_editor_lock_button), "Def. sperren");
+
+  remotify_editor_reserve_button = lv_button_create(access_container);
+  lv_obj_set_size(remotify_editor_reserve_button, 140, 32);
+  lv_obj_add_event_cb(remotify_editor_reserve_button,
+                      remotify_editor_access_cb, LV_EVENT_CLICKED,
+                      reinterpret_cast<void *>(1));
+  lv_label_set_text(lv_label_create(remotify_editor_reserve_button),
+                    "Reservieren");
+
+  // TAB 2: Kanal-Editor
+  remotify_editor_tab_channels = lv_tabview_add_tab(remotify_editor_tabview, "Kanäle");
+  lv_obj_set_flex_flow(remotify_editor_tab_channels, LV_FLEX_FLOW_COLUMN);
+  lv_obj_set_style_pad_all(remotify_editor_tab_channels, 6, 0);
+  lv_obj_set_style_pad_row(remotify_editor_tab_channels, 4, 0);
+
+  // Channel selector
+  lv_obj_t *ch_label = lv_label_create(remotify_editor_tab_channels);
+  lv_label_set_text(ch_label, "Kanal:");
+  lv_obj_set_style_text_color(ch_label, lv_color_hex(0xcccccc), 0);
+  
+  remotify_editor_channel = lv_dropdown_create(remotify_editor_tab_channels);
   lv_obj_set_width(remotify_editor_channel, LV_PCT(100));
   char channelOptions[256] = "MODELL";
   for (uint8_t i = 1; i <= remotify::kChannelCount; ++i) {
@@ -826,15 +887,25 @@ static void remotify_edit_model_btn_cb(lv_event_t *e) {
   }
   lv_dropdown_set_options(remotify_editor_channel, channelOptions);
 
-  remotify_editor_field = lv_dropdown_create(remotify_editor);
+  // Field selector
+  lv_obj_t *field_label = lv_label_create(remotify_editor_tab_channels);
+  lv_label_set_text(field_label, "Feld:");
+  lv_obj_set_style_text_color(field_label, lv_color_hex(0xcccccc), 0);
+  
+  remotify_editor_field = lv_dropdown_create(remotify_editor_tab_channels);
   lv_obj_set_width(remotify_editor_field, LV_PCT(100));
   lv_dropdown_set_options(
       remotify_editor_field,
-      "Modelname\nAktiv (0/1)\nRolle (0-8)\nTyp (0-2)\nLimit Min (-500..0)\n"
-      "Limit Max (0..500)\nCenter Offset (-500..500)\nFailsafe Modus (0/1)\n"
-      "Failsafe PWM (1000..2000)\nState Count (2..20)\nState Name");
+      "Modelname\nAktiv (0/1)\nRolle (0-8)\nTyp (0-2)\nLimit Min\n"
+      "Limit Max\nCenter Offset\nFailsafe Modus (0/1)\n"
+      "Failsafe PWM\nState Anzahl (2-20)\nState Name");
 
-  remotify_editor_state = lv_dropdown_create(remotify_editor);
+  // State selector
+  lv_obj_t *state_label = lv_label_create(remotify_editor_tab_channels);
+  lv_label_set_text(state_label, "State:");
+  lv_obj_set_style_text_color(state_label, lv_color_hex(0xcccccc), 0);
+  
+  remotify_editor_state = lv_dropdown_create(remotify_editor_tab_channels);
   lv_obj_set_width(remotify_editor_state, LV_PCT(100));
   lv_dropdown_set_options(
       remotify_editor_state,
@@ -842,7 +913,12 @@ static void remotify_edit_model_btn_cb(lv_event_t *e) {
       "State 8\nState 9\nState 10\nState 11\nState 12\nState 13\n"
       "State 14\nState 15\nState 16\nState 17\nState 18\nState 19\nState 20");
 
-  remotify_editor_value = lv_textarea_create(remotify_editor);
+  // Value input
+  lv_obj_t *value_label = lv_label_create(remotify_editor_tab_channels);
+  lv_label_set_text(value_label, "Wert:");
+  lv_obj_set_style_text_color(value_label, lv_color_hex(0xcccccc), 0);
+  
+  remotify_editor_value = lv_textarea_create(remotify_editor_tab_channels);
   lv_obj_set_width(remotify_editor_value, LV_PCT(100));
   lv_textarea_set_one_line(remotify_editor_value, true);
   lv_textarea_set_max_length(remotify_editor_value, 31);
@@ -850,40 +926,34 @@ static void remotify_edit_model_btn_cb(lv_event_t *e) {
   lv_obj_add_event_cb(remotify_editor_value, remotify_editor_value_focus_cb,
                       LV_EVENT_FOCUSED, NULL);
 
-  remotify_editor_status = lv_label_create(remotify_editor);
+  // Status message
+  remotify_editor_status = lv_label_create(remotify_editor_tab_channels);
   lv_label_set_text(remotify_editor_status,
-                    "NONE-Kanaele per CH-Auswahl hinzufuegen; locks=gesperrt.");
+                    "NONE-Kanäle hinzufügen; locks=gesperrt");
+  lv_obj_set_width(remotify_editor_status, LV_PCT(100));
+  lv_obj_set_style_text_color(remotify_editor_status, lv_color_hex(0xffaa00), 0);
 
+  // Bottom action buttons (Apply/Send and Close)
   lv_obj_t *actions = lv_obj_create(remotify_editor);
-  lv_obj_set_size(actions, LV_PCT(100), 32);
+  lv_obj_set_size(actions, LV_PCT(100), 40);
   lv_obj_set_flex_flow(actions, LV_FLEX_FLOW_ROW);
   lv_obj_set_flex_align(actions, LV_FLEX_ALIGN_SPACE_EVENLY,
                         LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-  lv_obj_set_style_pad_all(actions, 0, 0);
+  lv_obj_set_style_pad_all(actions, 2, 0);
   lv_obj_set_style_border_width(actions, 0, 0);
   lv_obj_set_style_bg_opa(actions, LV_OPA_TRANSP, 0);
-  remotify_editor_lock_button = lv_button_create(actions);
-  lv_obj_set_size(remotify_editor_lock_button, 115, 28);
-  lv_obj_add_event_cb(remotify_editor_lock_button, remotify_editor_access_cb,
-                      LV_EVENT_CLICKED, NULL);
-  lv_label_set_text(lv_label_create(remotify_editor_lock_button),
-                    "Definition sperren");
-  remotify_editor_reserve_button = lv_button_create(actions);
-  lv_obj_set_size(remotify_editor_reserve_button, 115, 28);
-  lv_obj_add_event_cb(remotify_editor_reserve_button,
-                      remotify_editor_access_cb, LV_EVENT_CLICKED,
-                      reinterpret_cast<void *>(1));
-  lv_label_set_text(lv_label_create(remotify_editor_reserve_button),
-                    "Modell reservieren");
+
   lv_obj_t *apply = lv_button_create(actions);
-  lv_obj_set_size(apply, 75, 28);
+  lv_obj_set_size(apply, 100, 32);
   lv_obj_add_event_cb(apply, remotify_editor_apply_cb, LV_EVENT_CLICKED, NULL);
   lv_label_set_text(lv_label_create(apply), "Senden");
-  lv_obj_t *close = lv_button_create(actions);
-  lv_obj_set_size(close, 65, 28);
-  lv_obj_add_event_cb(close, remotify_editor_close_cb, LV_EVENT_CLICKED, NULL);
-  lv_label_set_text(lv_label_create(close), "Schliessen");
 
+  lv_obj_t *close = lv_button_create(actions);
+  lv_obj_set_size(close, 100, 32);
+  lv_obj_add_event_cb(close, remotify_editor_close_cb, LV_EVENT_CLICKED, NULL);
+  lv_label_set_text(lv_label_create(close), "Schließen");
+
+  // Keyboard for text input
   remotify_editor_keyboard = lv_keyboard_create(lv_screen_active());
   lv_obj_set_size(remotify_editor_keyboard, LV_PCT(100), 130);
   lv_obj_align(remotify_editor_keyboard, LV_ALIGN_BOTTOM_MID, 0, 0);
@@ -1014,6 +1084,9 @@ void cleanup_models_page(void) {
   btn_edit_model = NULL;
   btn_model_access = NULL;
   remotify_editor = NULL;
+  remotify_editor_tabview = NULL;
+  remotify_editor_tab_model = NULL;
+  remotify_editor_tab_channels = NULL;
   remotify_editor_summary = NULL;
   remotify_editor_channel = NULL;
   remotify_editor_field = NULL;

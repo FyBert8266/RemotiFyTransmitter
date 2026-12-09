@@ -50,6 +50,9 @@ static bool is_holding_send_btn = false;
 static unsigned long send_btn_press_start_ms = 0;
 static bool is_success_feedback_active = false;
 static unsigned long success_feedback_start_ms = 0;
+static const int CHANNELS_PER_PAGE = 4;
+static int channel_list_page = 0;
+static void channel_page_async_cb(void *arg);
 
 // Dirty-Status je gepairtem Modell-Slot fuer pairedModels[idx].config
 static bool paired_config_dirty[MAX_PAIRED_MODELS] = { false };
@@ -58,6 +61,7 @@ static bool last_tracked_connected = false;
 
 extern PairedModelInfo *pairedModels;
 extern int8_t activeModelIndex;
+extern lv_obj_t *tabview;
 
 // Optionale externe Hooks aus anderen Modulen (falls vorhanden, schwach/extern angebunden)
 extern void apply_model_switch_from_ui(int newModelIndex) __attribute__((weak));
@@ -116,8 +120,9 @@ static void print_vram_status_model(const char *tag) {
   if (SerialInterface::isModuleEnabled(SerialInterface::Module::Memory)) {
   lv_mem_monitor_t mon;
   lv_mem_monitor(&mon);
-  SerialInterface::printDebug(SerialInterface::Module::Memory, "[VRAM DIAGNOSE] [%s] Auslastung: %d%% | Groesster freier Block: %u Bytes\n",
-                tag, (int)mon.used_pct, (unsigned int)mon.free_biggest_size);
+  SerialInterface::printDebug(SerialInterface::Module::Memory, "[VRAM DIAGNOSE] [%s] Auslastung: %d%% | Frei: %u Bytes | Groesster freier Block: %u Bytes | Fragmentierung: %d%%\n",
+                tag, (int)mon.used_pct, (unsigned int)mon.free_size,
+                (unsigned int)mon.free_biggest_size, (int)mon.frag_pct);
   
   }
 }
@@ -507,10 +512,20 @@ void on_model_page_active_model_changed(int newModelIndex) {
  */
 void cleanup_channel_list_page(void) {
   log_model_page_state("cleanup_channel_list_page:ENTER");
-  if (channel_config_subpage && lv_obj_is_valid(channel_config_subpage)) {
-    lv_obj_delete(channel_config_subpage);
+  lv_async_call_cancel(channel_page_async_cb,
+                       reinterpret_cast<void *>(static_cast<intptr_t>(-1)));
+  lv_async_call_cancel(channel_page_async_cb,
+                       reinterpret_cast<void *>(static_cast<intptr_t>(1)));
+  cleanup_channel_config_page();
+  if (file_list_popup && lv_obj_is_valid(file_list_popup)) {
+    lv_obj_t *overlay = lv_obj_get_parent(file_list_popup);
+    if (overlay && lv_obj_is_valid(overlay)) lv_obj_delete(overlay);
   }
-  channel_config_subpage = NULL;
+  file_list_popup = NULL;
+  if (mbox_delete_confirm && lv_obj_is_valid(mbox_delete_confirm)) {
+    lv_msgbox_close(mbox_delete_confirm);
+  }
+  mbox_delete_confirm = NULL;
 
   if (channel_list_subpage && lv_obj_is_valid(channel_list_subpage)) {
     lv_obj_delete(channel_list_subpage);
@@ -646,7 +661,8 @@ static void open_channel_config_async_cb(void *arg) {
   }
     return;
   }
-  if (!tab_configs || !lv_obj_is_valid(tab_configs)) {
+  if (!tab_configs || !lv_obj_is_valid(tab_configs) ||
+      !channel_list_subpage || !lv_obj_is_valid(channel_list_subpage)) {
   if (SerialInterface::isModuleEnabled(SerialInterface::Module::Models)) {
     SerialInterface::printDebug(SerialInterface::Module::Models, "[MODEL_PAGE][ERROR] open_channel_config_async_cb abgebrochen: tab_configs ungueltig!");
     
@@ -670,6 +686,18 @@ static void channel_click_cb(lv_event_t *e) {
   }
   if (idx < 0 || idx >= (intptr_t)currentConfig.channelCount || idx >= MAX_CHANNELS) return;
   lv_async_call(open_channel_config_async_cb, (void *)idx);
+}
+
+static void channel_page_async_cb(void *arg) {
+  if (!channel_list_subpage || !lv_obj_is_valid(channel_list_subpage)) return;
+  channel_list_page += static_cast<int>(reinterpret_cast<intptr_t>(arg));
+  build_channel_list_page();
+}
+
+static void channel_page_cb(lv_event_t *e) {
+  if (lv_async_call(channel_page_async_cb, lv_event_get_user_data(e)) != LV_RESULT_OK) {
+    SerialInterface::printError("[PROFILE] Seitenwechsel konnte nicht eingeplant werden.");
+  }
 }
 
 static void move_channel_order(int channel_idx, int direction) {
@@ -713,6 +741,7 @@ static void channel_move_down_cb(lv_event_t *e) {
 static void add_channel_async_cb(void *arg) {
   (void)arg;
   log_model_page_state("add_channel_async_cb:ENTER");
+  if (!channel_list_subpage || !lv_obj_is_valid(channel_list_subpage)) return;
 
   if (currentConfig.channelCount < 0) currentConfig.channelCount = 0;
   if (currentConfig.channelCount >= MAX_CHANNELS) {
@@ -1364,6 +1393,8 @@ extern void ta_event_cb(lv_event_t *e);
  */
 void build_channel_list_page(void) {
   log_model_page_state("build_channel_list_page:ENTER");
+  if (!tabview || !lv_obj_is_valid(tabview) ||
+      lv_tabview_get_tab_active(tabview) != 3) return;
   if (!tab_configs || !lv_obj_is_valid(tab_configs)) {
   if (SerialInterface::isModuleEnabled(SerialInterface::Module::Models)) {
     SerialInterface::printDebug(SerialInterface::Module::Models, "[MODEL_PAGE][ERROR] build_channel_list_page abgebrochen: tab_configs ungueltig!");
@@ -1393,11 +1424,12 @@ void build_channel_list_page(void) {
     SerialInterface::printDebug(SerialInterface::Module::Models, "[MODEL_PAGE][TRACE] Loesche alte channel_config_subpage=%p\n", (void *)channel_config_subpage);
     
   }
-    lv_obj_delete(channel_config_subpage);
+    cleanup_channel_config_page();
   }
   channel_config_subpage = NULL;
 
   if (channel_list_subpage && lv_obj_is_valid(channel_list_subpage)) {
+    cleanup_channel_keyboard();
   if (SerialInterface::isModuleEnabled(SerialInterface::Module::Models)) {
     SerialInterface::printDebug(SerialInterface::Module::Models, "[MODEL_PAGE][TRACE] Loesche alte channel_list_subpage=%p\n", (void *)channel_list_subpage);
     
@@ -1521,14 +1553,33 @@ void build_channel_list_page(void) {
   lv_obj_set_style_pad_row(list, 4, 0);
   lv_obj_set_scrollable(list, true);
   lv_obj_set_scrollbar_mode(list, LV_SCROLLBAR_MODE_AUTO);
-  remotify::ModelDefinition *previousModel =
-      static_cast<remotify::ModelDefinition *>(
-          malloc(sizeof(remotify::ModelDefinition)));
+  int totalChannels = currentConfig.channelCount;
+  if (activeRemotifyModelValid && activeRemotifyModel) {
+    for (int i = totalChannels; i < static_cast<int>(remotify::kChannelCount); ++i) {
+      if (activeRemotifyModel->channels[i].active) totalChannels = i + 1;
+    }
+  }
+  const int pageCount = totalChannels > 0
+      ? (totalChannels + CHANNELS_PER_PAGE - 1) / CHANNELS_PER_PAGE : 1;
+  if (channel_list_page < 0) channel_list_page = 0;
+  if (channel_list_page >= pageCount) channel_list_page = pageCount - 1;
+  const int pageStart = channel_list_page * CHANNELS_PER_PAGE;
+  const int pageEnd = pageStart + CHANNELS_PER_PAGE;
+  remotify::ModelDefinition *previousModel = NULL;
+  if (activeRemotifyModelValid && activeRemotifyModel) {
+    previousModel = static_cast<remotify::ModelDefinition *>(
+        malloc(sizeof(remotify::ModelDefinition)));
+    if (!previousModel) {
+      SerialInterface::printError(
+          "[PROFILE] Kein Heap fuer den Vergleich der Modellkonfiguration.");
+    }
+  }
   const bool havePreviousModel =
       previousModel && activeRemotifyModelValid && activeRemotifyModel &&
       remotify::loadStoredModelDefinition(activeRemotifyModel->modelMac,
                                            previousModel);
-  for (intptr_t i = 0; i < (intptr_t)currentConfig.channelCount; i++) {
+  for (intptr_t i = pageStart;
+       i < pageEnd && i < (intptr_t)currentConfig.channelCount; i++) {
     char buf[128];
     char changedFields[64] = "";
     bool profileMismatch = false;
@@ -1654,8 +1705,9 @@ void build_channel_list_page(void) {
   }
   if (activeRemotifyModelValid && activeRemotifyModel &&
       currentConfig.channelCount < remotify::kChannelCount) {
-    for (uint8_t i = static_cast<uint8_t>(currentConfig.channelCount);
-         i < remotify::kChannelCount; ++i) {
+    for (int i = pageStart > currentConfig.channelCount
+                     ? pageStart : currentConfig.channelCount;
+         i < pageEnd && i < static_cast<int>(remotify::kChannelCount); ++i) {
       const remotify::ChannelDefinition &channel =
           activeRemotifyModel->channels[i];
       if (!channel.active) continue;
@@ -1670,6 +1722,38 @@ void build_channel_list_page(void) {
     }
   }
   free(previousModel);
+
+  lv_obj_t *page_controls = lv_obj_create(right_panel);
+  lv_obj_set_size(page_controls, LV_PCT(100), 32);
+  lv_obj_set_flex_flow(page_controls, LV_FLEX_FLOW_ROW);
+  lv_obj_set_flex_align(page_controls, LV_FLEX_ALIGN_SPACE_BETWEEN,
+                        LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+  lv_obj_set_style_pad_all(page_controls, 0, 0);
+  lv_obj_set_style_border_width(page_controls, 0, 0);
+  lv_obj_set_style_bg_opa(page_controls, LV_OPA_TRANSP, 0);
+  lv_obj_set_scrollable(page_controls, false);
+
+  lv_obj_t *previous = lv_button_create(page_controls);
+  lv_obj_set_size(previous, 42, 30);
+  lv_obj_add_event_cb(previous, channel_page_cb, LV_EVENT_CLICKED,
+                      reinterpret_cast<void *>(static_cast<intptr_t>(-1)));
+  if (channel_list_page == 0) lv_obj_add_state(previous, LV_STATE_DISABLED);
+  lv_obj_t *previous_label = lv_label_create(previous);
+  lv_label_set_text(previous_label, LV_SYMBOL_LEFT);
+  lv_obj_center(previous_label);
+
+  lv_obj_t *page_label = lv_label_create(page_controls);
+  lv_label_set_text_fmt(page_label, "Seite %d / %d", channel_list_page + 1,
+                        pageCount);
+
+  lv_obj_t *next = lv_button_create(page_controls);
+  lv_obj_set_size(next, 42, 30);
+  lv_obj_add_event_cb(next, channel_page_cb, LV_EVENT_CLICKED,
+                      reinterpret_cast<void *>(static_cast<intptr_t>(1)));
+  if (channel_list_page + 1 >= pageCount) lv_obj_add_state(next, LV_STATE_DISABLED);
+  lv_obj_t *next_label = lv_label_create(next);
+  lv_label_set_text(next_label, LV_SYMBOL_RIGHT);
+  lv_obj_center(next_label);
   check_config_changes();
 
   if (SerialInterface::isModuleEnabled(SerialInterface::Module::Models)) {
